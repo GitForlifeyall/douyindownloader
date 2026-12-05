@@ -25,6 +25,15 @@ This document logs all architectural decisions, code changes, pipeline updates, 
    - Installed `funasr==1.4.29` and `modelscope==1.40.3` in `.venv` and added them to [requirements.txt](file:///c:/Users/shahi/OneDrive/Desktop/douyin/requirements.txt).
    - Verified `py_compile`, unit tests (`fit_planner`, `dub_qc`, `map_sensevoice_tags`, `sanitize_omnivoice_text`), `pipeline.py --help`, and 30s Vulkan Whisper smoke test on `tests/test_artifacts/test_cut_30s.mp4` (`20.1s`, 8 blocks, zero TTS generated).
 
+### [2026-12-06] Downloaded & Dubbed 《老兵归来》 First 1-Min Clip (`laobing_1min.mp4`)
+1. **Download & Trim**:
+   - Downloaded `https://v.douyin.com/t61vPD8xp9g/` (`《老兵归来》1-6合集 #ai漫剧`) via `DownloaderAPI` to `input/2026-09-28 15.45.03-视频-猪儿虫漫屋-《老兵归来》1-6合集 #ai漫剧.mp4`, and trimmed the first 60s to [input/laobing_1min.mp4](file:///c:/Users/shahi/OneDrive/Desktop/douyin/input/laobing_1min.mp4).
+2. **FireRedASR Lock Guard ([dubbing_studio/transcriber.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/transcriber.py))**:
+   - Added a local-cache check in `_refine_mandarin_with_fireredasr` so un-cached `FireRedASR-AED-L` skips cleanly without deadlocking on concurrent ModelScope downloads.
+3. **Verified Output**:
+   - Generated [output/laobing_1min.mp4](file:///c:/Users/shahi/OneDrive/Desktop/douyin/output/laobing_1min.mp4) (`60.13s`, 1080x1920 H.264/AAC, 28.4 MB) in `292.9s` (`4.88 min`) using `stems.cpp` `htdemucs` Vulkan (`27.3s`), FunASR Paraformer-zh + SenseVoice (`114.6s`), `sherpa-onnx` diarization (`29.4s`), Gemini English translation (`41.3s`), and ElevenLabs synthesis & surgical render (`69.7s`).
+   - [output/studio/laobing_1min/project.json](file:///c:/Users/shahi/OneDrive/Desktop/douyin/output/studio/laobing_1min/project.json): `9/9` clips `ready` (`SPEAKER_00` Female `sarah`, `SPEAKER_01` Male `roger`).
+
 ### [2026-12-06] Local OmniVoice (`k2-fsa/OmniVoice`) English 1-Min Studio Test
 1. **OmniVoice Local Setup & Caching ([dubbing_studio/tts_omnivoice.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/tts_omnivoice.py), [dubbing_studio/translator.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/translator.py))**:
    - Installed `omnivoice==0.2.1` and `gradio_client` in `.venv`, downloaded `k2-fsa/OmniVoice` to `D:\hf_cache\hub\models--k2-fsa--OmniVoice\snapshots\3fc979d1cd72492cd679c5ac2611e0d7ac047ba1`, and added module-level `_SHARED_LOCAL_MODELS` caching so the model loads once per process.
