@@ -115,14 +115,66 @@ export async function logToSupabase(accountData) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
 
-    const endpoint = `${supabaseUrl}/rest/v1/${tableName}?on_conflict=email`;
+    // The table has a UNIQUE(email) constraint, so a second platform for the
+    // same mailbox cannot be a separate row. Merge per-platform data into
+    // details.platforms instead of letting Metricool overwrite Facebook.
+    let existing = null;
+    try {
+      const lookup = await fetch(
+        `${supabaseUrl}/rest/v1/${tableName}?email=eq.${encodeURIComponent(payload.email)}&select=*`,
+        {
+          headers: {
+            "apikey": supabaseKey,
+            "Authorization": `Bearer ${supabaseKey}`,
+            "Accept": "application/json",
+          },
+          signal: controller.signal,
+        },
+      );
+      if (lookup.ok) {
+        const rows = await lookup.json().catch(() => []);
+        existing = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+      }
+    } catch (e) { }
+
+    if (existing) {
+      const platforms = { ...(existing.details?.platforms || {}) };
+      // Seed the previous platform's data if this row predates the merge logic,
+      // otherwise the first merge would drop it.
+      const prevPlatform = String(existing.platform || "").toLowerCase();
+      if (prevPlatform && !platforms[prevPlatform]) {
+        const { platforms: _drop, ...prevDetails } = existing.details || {};
+        platforms[prevPlatform] = {
+          status: existing.status,
+          profile_url: existing.profile_url,
+          username: existing.username,
+          updated_at: existing.updated_at,
+          ...prevDetails,
+        };
+      }
+      platforms[payload.platform.toLowerCase()] = {
+        status: payload.status,
+        profile_url: payload.profile_url,
+        username: payload.username,
+        updated_at: payload.updated_at,
+        ...payload.details,
+      };
+      payload.details = { ...payload.details, platforms };
+      if (!payload.two_factor_secret) payload.two_factor_secret = existing.two_factor_secret || "";
+      if (!payload.backup_codes) payload.backup_codes = existing.backup_codes || "";
+      if (!payload.proxy) payload.proxy = existing.proxy || "";
+    }
+
+    const endpoint = existing
+      ? `${supabaseUrl}/rest/v1/${tableName}?id=eq.${existing.id}`
+      : `${supabaseUrl}/rest/v1/${tableName}`;
     const resp = await fetch(endpoint, {
-      method: "POST",
+      method: existing ? "PATCH" : "POST",
       headers: {
         "apikey": supabaseKey,
         "Authorization": `Bearer ${supabaseKey}`,
         "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates,return=representation"
+        "Prefer": "return=representation"
       },
       body: JSON.stringify(payload),
       signal: controller.signal

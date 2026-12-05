@@ -28,6 +28,18 @@
       "skillPath": "skills/camoufox-cli/SKILL.md",
       "computedHash": "afa3e024c38fdf68735250e5ce64db907490b8f4cc54834713230e0f1da03ac5"
     },
+    "dubbing": {
+      "source": "elevenlabs/skills",
+      "sourceType": "github",
+      "skillPath": "dubbing/SKILL.md",
+      "computedHash": "e4a727334bc88ccd0b7daa833cf325517952bcb82c3028a2bcaa47c017184103"
+    },
+    "ffmpeg": {
+      "source": "digitalsamba/agent-video-toolkit",
+      "sourceType": "github",
+      "skillPath": ".claude/skills/ffmpeg/SKILL.md",
+      "computedHash": "f499da9d4bf5ec9816ab7a87b1bf24d7dfc93ecc3cb30cd210c062b40fa4b01c"
+    },
     "fingerprint-ci-gate": {
       "source": "liarjsdev/liarjs-skills",
       "commit": "4068c79209753c74f895a4a5a6d117fcde8d94d1",
@@ -55,6 +67,30 @@
       "sourceType": "github",
       "skillPath": "skills/playwright-stealth-verify/SKILL.md",
       "computedHash": "794f047636228a758e0aada415c693c59a795dbabc3e452ad3fabca1916866b0"
+    },
+    "speech-to-text": {
+      "source": "elevenlabs/skills",
+      "sourceType": "github",
+      "skillPath": "speech-to-text/SKILL.md",
+      "computedHash": "442848a71d35474c7c1d36536ec55713f621f2df2ba74fa75826333fd334316c"
+    },
+    "video-editing": {
+      "source": "affaan-m/ecc",
+      "sourceType": "github",
+      "skillPath": "skills/video-editing/SKILL.md",
+      "computedHash": "021c5b9207697949a1a40c936617793e3db0cb03904f3c3388e153337c290da1"
+    },
+    "voice-changer": {
+      "source": "elevenlabs/skills",
+      "sourceType": "github",
+      "skillPath": "voice-changer/SKILL.md",
+      "computedHash": "284dbc3cf259460b4c01743bb8d42e8841eb72f659f6a9a79d187ede66247f1b"
+    },
+    "voicestudio": {
+      "source": "debpalash/voicestudio",
+      "sourceType": "github",
+      "skillPath": "skills/voicestudio/SKILL.md",
+      "computedHash": "6aa8905113afc1cb1e0ce4c5825143f3ab0d002987b1bf0fc56ada0500782495"
     }
   }
 }

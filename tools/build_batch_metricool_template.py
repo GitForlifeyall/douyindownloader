@@ -31,7 +31,7 @@ OUT_FILENAME = "metricool_schedule_template.csv"
 
 # YouTube defaults for a movie-recap Shorts channel (title/description/tags come from metadata)
 YOUTUBE_DEFAULTS = {
-    "Youtube": "true",
+    "Youtube": "false",
     "Youtube Video Type": "SHORT",
     "Youtube Video Privacy": "PUBLIC",
     "Youtube video for kids": "false",

@@ -51,7 +51,7 @@ def build_row(headers: list[str], title: str, sched_dt: datetime) -> dict[str, s
         "Instagram": "true",
         "Pinterest": "false",
         "TikTok": "true",
-        "Youtube": "true",
+        "Youtube": "false",
         "Threads": "true",
         "Bluesky": "false",
         "Instagram Post Type": "REEL",

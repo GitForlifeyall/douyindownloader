@@ -14,13 +14,24 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
-const CAMOUFOX_PATH = "file:///C:/Users/rudra/AppData/Roaming/npm/node_modules/camoufox-cli/node_modules/camoufox-js/dist/index.js";
-const { Camoufox } = await import(CAMOUFOX_PATH);
+// Transparent self-respawn under Node 22 with --experimental-sqlite if launched with Node < 22
+const NODE22_CANDIDATE = path.join(
+  process.env.LOCALAPPDATA || "",
+  "Programs", "NodeJS", "node22", "node.exe"
+);
+if (parseInt(process.versions.node.split(".")[0], 10) < 22 && fs.existsSync(NODE22_CANDIDATE)) {
+  const result = spawnSync(NODE22_CANDIDATE, ["--experimental-sqlite", ...process.execArgv, ...process.argv.slice(1)], {
+    stdio: "inherit",
+    env: process.env,
+  });
+  process.exit(result.status ?? 0);
+}
 
-const FP_GENERATOR_PATH = "file:///C:/Users/rudra/AppData/Roaming/npm/node_modules/camoufox-cli/node_modules/fingerprint-generator/index.mjs";
-const { FingerprintGenerator } = await import(FP_GENERATOR_PATH);
+import { Camoufox } from "./node_modules/camoufox-js/dist/index.js";
+import { FingerprintGenerator } from "./node_modules/fingerprint-generator/index.mjs";
+import { camoufoxLaunchOverrides } from "./camoufox_env.mjs";
 const FP_GENERATOR = new FingerprintGenerator({ browsers: ["firefox"], operatingSystems: ["windows"] });
 
 const CAMOUFOX_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0";
@@ -113,8 +124,16 @@ function parseProxy(str) {
   return { server: `http://${clean}` };
 }
 
-const profilesRoot = path.resolve("output", "profiles facebook");
-const profileDir = path.resolve(profilesRoot, profileName);
+let profilesRoot = path.resolve("output", "profiles facebook");
+let profileDir = path.resolve(profilesRoot, profileName);
+
+// Check if profile exists in output/profiles or output/profiles facebook
+if (!fs.existsSync(profileDir)) {
+  const unifiedDir = path.resolve("output", "profiles", profileName);
+  if (fs.existsSync(unifiedDir)) {
+    profileDir = unifiedDir;
+  }
+}
 fs.mkdirSync(profileDir, { recursive: true });
 
 // Check saved proxy in account_info.json or registry
@@ -226,7 +245,16 @@ try {
   execFileSync("python", [agingScript, profileDir], { timeout: 10000 });
 } catch (e) { }
 
+// Clear stale locks
+for (const lock of ["parent.lock", "lock", ".parentlock"]) {
+  const lockPath = path.join(profileDir, lock);
+  if (fs.existsSync(lockPath)) {
+    try { fs.unlinkSync(lockPath); } catch (e) { }
+  }
+}
+
 const browserConfig = {
+  ...camoufoxLaunchOverrides(),
   user_data_dir: profileDir,
   headless: false,
   os: "windows",
@@ -262,8 +290,8 @@ const browserConfig = {
 };
 
 const browser = await Camoufox(browserConfig);
-const context = (browser.contexts && browser.contexts().length > 0) ? browser.contexts()[0] : null;
-if (context) {
+const context = (browser.contexts && browser.contexts().length > 0) ? browser.contexts()[0] : browser;
+if (context && context.addCookies) {
   await context.addCookies([
     {
       name: "locale",
@@ -360,4 +388,16 @@ if (suspCheck.isSuspended) {
 console.log("[Facebook] Profile is loaded and live on your screen.");
 console.log("[Facebook] Close the browser window when you are done.");
 
-await new Promise((resolve) => browser.on("close", resolve));
+await new Promise((resolve) => {
+  if (context && context.on) context.on("close", resolve);
+  if (page && page.on) {
+    page.on("close", () => {
+      try {
+        if (!context || !context.pages || context.pages().length === 0) resolve();
+      } catch (e) {
+        resolve();
+      }
+    });
+  }
+  if (browser && browser.on && browser !== context) browser.on("close", resolve);
+});

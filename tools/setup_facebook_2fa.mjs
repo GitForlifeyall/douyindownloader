@@ -459,8 +459,22 @@ async function handlePasswordChallengeIfPresent(container, password, page = null
       const submitBtn = container.locator("button:has-text('Continue'), button:has-text('Submit'), [role='button']:has-text('Continue'), [role='button']:has-text('Submit'), button[type='submit']:visible").first();
       if ((await submitBtn.count()) > 0 && (await submitBtn.isVisible().catch(() => false))) {
         console.log("[Facebook 2FA] Submitting password challenge...");
-        await humanClick(page || container, submitBtn).catch(() => submitBtn.click());
-        await new Promise((r) => setTimeout(r, 4000));
+        // Direct click first: the humanized trajectory click can miss this
+        // dialog button, which leaves the password screen up forever.
+        await submitBtn.click({ force: true }).catch(() => { });
+        await new Promise((r) => setTimeout(r, 2500));
+        if ((await container.locator("input[type='password']:visible").count()) > 0) {
+          console.log("[Facebook 2FA] Password screen still up; trying DOM click fallback...");
+          await (page || container).evaluate(() => {
+            const btns = Array.from(document.querySelectorAll("button, [role='button']"));
+            const b = btns.find((x) => /^(continue|submit|next)$/i.test((x.innerText || "").trim()));
+            if (b) {
+              b.click();
+              b.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            }
+          }).catch(() => { });
+          await new Promise((r) => setTimeout(r, 2500));
+        }
         return true;
       }
     }
@@ -919,9 +933,24 @@ export async function setupFacebook2FA(page, emailTarget, password = null, expli
       console.log("[Facebook 2FA - State 1] Found 'Get started' screen. Clicking...");
       const getStartedBtn = container.locator("div[role='button']:visible:has-text('Get started'), button:visible:has-text('Get started')").first();
       if ((await getStartedBtn.count()) > 0 && (await getStartedBtn.isVisible())) {
-        await humanClick(page, getStartedBtn).catch(() => getStartedBtn.click());
+        // Direct click first: the humanized trajectory click can land beside the
+        // button on this dialog, which leaves the screen unchanged forever.
+        await getStartedBtn.click({ force: true }).catch(() => { });
+        await page.waitForTimeout(2500);
+        if ((await page.content()).includes("Set up extra protection")) {
+          console.log("[Facebook 2FA - State 1] Still on the intro screen; trying DOM click fallback...");
+          await page.evaluate(() => {
+            const btns = Array.from(document.querySelectorAll("div[role='button'], button"));
+            const b = btns.find((x) => (x.innerText || "").trim().toLowerCase().includes("get started"));
+            if (b) {
+              b.click();
+              b.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            }
+          }).catch(() => { });
+          await page.waitForTimeout(2500);
+        }
         console.log("[Facebook 2FA - State 1] Clicked 'Get started'. Waiting for next screen...");
-        await page.waitForTimeout(4000);
+        await page.waitForTimeout(2000);
         continue;
       }
     }

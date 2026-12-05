@@ -7,6 +7,82 @@ This document logs all architectural decisions, code changes, pipeline updates, 
 
 ## Session History & Major Changes
 
+### [2026-12-06] Studio Dubbing Pipeline Default Mode, FunASR/FireRedASR/SenseVoice, VoiceStudio Upgrades & `-whisper` Fallback
+1. **New Default Studio Mode ([dubbing_studio/pipeline.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/pipeline.py), [dubbing_studio/transcriber.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/transcriber.py))**:
+   - Made `--mode studio` (ElevenLabs Dubbing Studio clone) the **default** pipeline mode unless `-whisper` / `--whisper`, `--block-aligned`, `--paragraph`, or an explicit `--mode` is passed.
+   - Added `-whisper` / `--whisper` CLI flag to bypass FunASR Studio ASR and revert to Whisper (`tools/whisper_vulkan` GPU primary, CPU `faster-whisper int8` fallback).
+   - Implemented `FunASRTranscriber` in `dubbing_studio/transcriber.py`:
+     - **Stage 2 (Primary Mandarin ASR):** `paraformer-zh` + `fsmn-vad` + `ct-punc` + word/char timestamps (`funasr-onnx` DirectML GPU when available, CPU fallback). Auto-routes Cantonese (`yue`) to `SenseVoiceSmall`, and non-Chinese to `tools/whisper_vulkan`.
+     - **Stage 3 (2nd-Pass Mandarin Refiner):** `FireRedASR-AED-L` text refinement preserving Paraformer timestamps.
+     - **Forced Alignment:** `Qwen/Qwen3-ForcedAligner-0.6B` (`qwen-asr`) refines word/character and block timestamps after text refinement/Cantonese pass.
+     - **Stage 5 (Default Emotion/Event Pass):** `SenseVoiceSmall` + `map_sensevoice_tags()` + `sanitize_omnivoice_text()` mapping `LAUGHTER`→`[laughter]`, `SIGH`→`[sigh]`, and `HAPPY`/`SAD`/`ANGRY`→`direction` metadata while stripping `[excited]`/`[sad]`/`[angry]` before OmniVoice.
+2. **VoiceStudio Ported Modules (`dubbing_studio/`)**:
+   - Added [dubbing_studio/speaker_clone.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/speaker_clone.py): Clean `5–15s` per-speaker & `>=3s` per-segment reference extraction from `speech.wav` with `0.3s` turn-bleed guard and short-turn pooling, wired into [dubbing_studio/studio_project.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/studio_project.py) and [dubbing_studio/tts_omnivoice.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/tts_omnivoice.py).
+   - Added [dubbing_studio/fit_planner.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/fit_planner.py): Smart Fit planner (slack absorption, underrun fill `>=0.85x`, 50/50 audio/video split, `MIN_ATEMPO_S=0.05` guard, `normalize_clip_safe` clip-safe scaling), wired into [dubbing_studio/studio_renderer.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/studio_renderer.py).
+   - Added [dubbing_studio/dub_qc.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/dub_qc.py): Second-pass ASR drift scoring (`word_error_rate` / `score_dub`) via `tools/whisper_vulkan` (CPU `faster-whisper` fallback), wired into [dubbing_studio/studio_renderer.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/studio_renderer.py).
+   - Updated [dubbing_studio/block_aligner.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/block_aligner.py) to default CPU `int8` cleanly when CUDA is unavailable.
+3. **Dependencies & Verification**:
+   - Installed `funasr==1.4.29` and `modelscope==1.40.3` in `.venv` and added them to [requirements.txt](file:///c:/Users/shahi/OneDrive/Desktop/douyin/requirements.txt).
+   - Verified `py_compile`, unit tests (`fit_planner`, `dub_qc`, `map_sensevoice_tags`, `sanitize_omnivoice_text`), `pipeline.py --help`, and 30s Vulkan Whisper smoke test on `tests/test_artifacts/test_cut_30s.mp4` (`20.1s`, 8 blocks, zero TTS generated).
+
+### [2026-12-06] Local OmniVoice (`k2-fsa/OmniVoice`) English 1-Min Studio Test
+1. **OmniVoice Local Setup & Caching ([dubbing_studio/tts_omnivoice.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/tts_omnivoice.py), [dubbing_studio/translator.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/translator.py))**:
+   - Installed `omnivoice==0.2.1` and `gradio_client` in `.venv`, downloaded `k2-fsa/OmniVoice` to `D:\hf_cache\hub\models--k2-fsa--OmniVoice\snapshots\3fc979d1cd72492cd679c5ac2611e0d7ac047ba1`, and added module-level `_SHARED_LOCAL_MODELS` caching so the model loads once per process.
+   - Updated `tts_omnivoice.py` to use American English accent (`Auto`) for non-Indian languages and added ASR homophone/split-word awareness (`记`/`寄`, `紧急插播`) in `translator.py`.
+2. **Verified English OmniVoice Output**:
+   - Generated [output/nuclear_blast_1min.mp4](file:///c:/Users/shahi/OneDrive/Desktop/douyin/output/nuclear_blast_1min.mp4) (`947.8s` total; `stems.cpp` Vulkan `20.2s`, Whisper Vulkan `10.1s`, `sherpa-onnx` `45.2s`, Gemini translation `10.2s`, OmniVoice CPU synthesis & render `840.9s`).
+   - Voices: `SPEAKER_00` (`male` → `omnivoice:male_deep`), `SPEAKER_01` (`female` → `omnivoice:female_engaging`), `SPEAKER_02` (`male` → `omnivoice:male_energetic`).
+
+### [2026-12-05] VoiceStudio Pacing/Silence Fixes & English 1-Min Studio Test
+1. **VoiceStudio Speech-Onset/End Alignment ([dubbing_studio/onset_align.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/onset_align.py))**:
+   - Ported VoiceStudio's pure-NumPy `snap_segments_to_speech` (`snap_segment_starts` + `trim_segment_ends`) using 70–400 Hz voiced autocorrelation + sustained RMS energy on isolated `speech.wav`.
+2. **Same-Speaker Fragment Merging, Clause Smoothing & Underrun Fill ([dubbing_studio/diarizer.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/diarizer.py), [dubbing_studio/studio_project.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/studio_project.py), [dubbing_studio/translator.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/translator.py))**:
+   - Enhanced `merge_short_same_speaker_blocks` (`min_dur=1.40s`, `min_compact_chars=7`, `max_gap=1.20s`, `max_merged_dur=14.50s`) with mid-sentence speaker continuity smoothing, reducing `15 -> 10` natural turns on `nuclear_blast_1min` (unifying `34.43–41.62s` under `roger` and `47.40–59.91s` under `sarah`).
+   - Added VoiceStudio Underrun Fill (`UNDERRUN_TOLERANCE=0.95`, floor `0.85x` pitch-preserving `atempo`) in `StudioProject._compute_clip_timing_fit` and anti-repetition continuity instructions in `translate_studio_dialogue`.
+3. **Tight Surgical Background Intervals ([dubbing_studio/studio_renderer.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/studio_renderer.py))**:
+   - Added `_active_speech_intervals(speech.wav)` unioned with `(raw_start, raw_end)` so `build_surgical_background` preserves 100% original audio/SFX during silent gaps inside bloated Whisper slots.
+4. **English 1-Minute Dubbing Studio Test & Verification**:
+   - Ran [tests/test_dubbing_studio_mode.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/tests/test_dubbing_studio_mode.py) (`ALL STUDIO MODE TESTS PASSED`).
+   - Generated updated English Studio output [output/nuclear_blast_1min.mp4](file:///c:/Users/shahi/OneDrive/Desktop/douyin/output/nuclear_blast_1min.mp4) (`60.13s`, 1080x1920 H.264/AAC, 30.4 MB) in 244.5s (`stems.cpp` `htdemucs` Vulkan `38.0s`, Whisper Large Vulkan `17.6s`, `sherpa-onnx` `44.6s`, Gemini Studio English translation `12.8s`, ElevenLabs synthesis & render `120.9s`).
+   - Verified [output/studio/nuclear_blast_1min/project.json](file:///c:/Users/shahi/OneDrive/Desktop/douyin/output/studio/nuclear_blast_1min/project.json) (`10/10` English clips `ready`, `SPEAKER_00` Male `roger`, `SPEAKER_01` Female `sarah`, `SPEAKER_02` Male `brian`).
+
+### [2026-12-05] Sherpa-ONNX Neural Diarization, Male/Female Gender Casting & JSON Studio Translation
+1. **Open-Access Neural Diarization & Male/Female Gender Fix ([dubbing_studio/diarizer.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/diarizer.py))**:
+   - Diagnosed why the initial 1-minute test assigned female voices (`sarah` + `laura`) to all turns: gated `pyannote/speaker-diarization-3.1` was skipped without `HF_TOKEN`, acoustic fallback collapsed 13/14 turns into one speaker, and yelling male turns pushed median `F0` above 175 Hz while calm anchor intervals dropped `p25_f0` below 142 Hz.
+   - Wired open-access `sherpa-onnx` neural diarization (`tools/diarizer_onnx/sherpa-onnx-pyannote-segmentation-3-0/model.onnx` + `tools/diarizer_onnx/3dspeaker_eres2net_zh.onnx`, `threshold=0.90`) between Pyannote 3.1 and `acoustic_clustering`, plus a collapse guard when `--speakers >= 2` is passed.
+   - Added `p25_f0` pitch-floor checking (`p25 < 142 Hz`), `_refine_genders_with_context` (Gemini dialogue-role + F0 tie-breaker), and a micro-split guard (`>= 0.70s` and `>= 4` compacted chars) in `resplit_blocks_by_word_speakers` so compound words are not shredded across speakers.
+2. **VoiceStudio JSON-Keyed Studio Translation ([dubbing_studio/translator.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/translator.py))**:
+   - Replaced fragile SRT-block counting in `translate_studio_dialogue` (which caused 19-vs-18 reconciliation leaks, `[Block #N]` leakage, `"..."` stubs, and per-clip retry storms) with strict JSON-keyed `{id: text}` batching, CJK-leak rejection in `_looks_like_target`, at most one batched JSON repair pass, and `_reflect_and_polish_batch`.
+3. **ElevenLabs Concurrency Cap ([dubbing_studio/studio_project.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/studio_project.py), [config/exhausted_elevenlabs_keys.json](file:///c:/Users/shahi/OneDrive/Desktop/douyin/config/exhausted_elevenlabs_keys.json))**:
+   - Capped `StudioProject.synthesize_all_clips` ElevenLabs workers to active pool size (`<= 3`) so free/starter keys do not hit burst `429 concurrent_limit_exceeded` / `401 detected_unusual_activity` lockouts, and verified both ElevenLabs keys (`sk_abb9...a538`, `sk_e915...dcbe`).
+4. **Verified E2E 1-Minute Output & Tests**:
+   - Regenerated [output/nuclear_blast_1min.mp4](file:///c:/Users/shahi/OneDrive/Desktop/douyin/output/nuclear_blast_1min.mp4) (`60.13s`, 1080x1920 H.264/AAC, 30.1 MB) in 230.3s (`stems.cpp` `htdemucs` Vulkan `20.6s`, Whisper Large Vulkan `15.2s`, `sherpa-onnx` `39.6s`, Gemini Studio translation `14.7s`, ElevenLabs synthesis & render `130.2s`).
+   - Verified [output/studio/nuclear_blast_1min/project.json](file:///c:/Users/shahi/OneDrive/Desktop/douyin/output/studio/nuclear_blast_1min/project.json): `SPEAKER_00` (`male`, `p25=109.6 Hz` -> `elevenlabs:roger`), `SPEAKER_01` (`female`, `p25=156.1 Hz` -> `elevenlabs:sarah`), `SPEAKER_02` (`male`, `p25=125.2 Hz` -> `elevenlabs:brian`), all 15 Hindi clips `ready`.
+   - Re-ran [tests/test_dubbing_studio_mode.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/tests/test_dubbing_studio_mode.py) (`ALL STUDIO MODE TESTS PASSED`).
+
+### [2026-12-05] Dubbing Studio Mode (`--mode studio` / `--dubbing-studio`, ElevenLabs Dubbing Studio Clone)
+1. **Installed Recommended Skills (`.agents/skills/`)**:
+   - Installed `voicestudio`, `dubbing`, `voice-changer`, `speech-to-text`, `ffmpeg`, and `video-editing`.
+2. **Meta HTDemucs `htdemucs_ft` Lean Retry Ladder (`dubbing_studio/separator.py`) & Vocal-First ASR (`dubbing_studio/transcriber.py`, `dubbing_studio/pipeline.py`)**:
+   - Configured `htdemucs_ft` (maximum-quality 4-stem Meta HTDemucs) as the Studio separator with VoiceStudio's lean retry ladder (`--segment 4 --overlap 0.1` fallback) and model-aware caching in `stems_meta.json`.
+   - Moved Studio mode stem separation BEFORE ASR so Whisper Large transcribes clean isolated `speech.wav` instead of mixed video audio, and saves `<stem>_words.json` alongside `_raw.srt`.
+3. **Multi-Speaker Diarization, Word-Level Re-Split & Male/Female Voice Selection (`dubbing_studio/diarizer.py`)**:
+   - Added `pyannote.audio` (`pyannote/speaker-diarization-3.1`) diarization with CUDA/CPU auto-selection and pre-loaded 16 kHz waveform tensors, plus an offline acoustic clustering fallback (`librosa` + `AgglomerativeClustering`) when `HF_TOKEN` is unset.
+   - Added `resplit_blocks_by_word_speakers` to split multi-speaker ASR blocks at word-level speaker boundaries while denoising isolated 1-word mid-sentence blips.
+   - Added `detect_speaker_genders` (`librosa.yin` F0 + spectral centroid) and `assign_voices_for_speakers` to automatically map Male/Female speakers to distinct non-colliding voices across ElevenLabs, Google Gemini, Sarvam, OmniVoice, and Kokoro.
+4. **Global Theme/Glossary, Autofit Pass, Project State & Surgical Background (`dubbing_studio/translator.py`, `dubbing_studio/studio_project.py`, `dubbing_studio/studio_renderer.py`)**:
+   - Added `STUDIO_DUBBING_PROMPT`, `extract_translation_context` (global theme + up to 30 glossary pairs, manual overrides win), and `autofit_overflow_clips` (tightening overflowing clips) in [dubbing_studio/translator.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/translator.py).
+   - Built [dubbing_studio/studio_project.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/studio_project.py) (`project.json` with `translation_context`, clip-level regen, speaker updates, split/merge, autofit).
+   - Built [dubbing_studio/studio_renderer.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/studio_renderer.py) with `build_surgical_background` (100% untouched original audio outside dialogue intervals, 10 ms crossfade into `htdemucs_ft` `no_vocals.wav` inside dialogue intervals), `-14 LUFS` mastering, ASS captions, and `h264_amf`/`h264_nvenc`/`libx264` muxing.
+   - Installed `stems.cpp` v0.1.10 Windows Vulkan (`tools/stems_vulkan/stems-split.exe` + `htdemucs-42M-v1.0-F16.gguf`) and wired `_find_stems_vulkan` into [dubbing_studio/separator.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/separator.py), cutting 1-minute HTDemucs separation on AMD RX 6550M to **21.1s** (paired with Whisper Large Vulkan **10.2s**).
+   - Generated end-to-end 1-minute Studio test video [output/nuclear_blast_1min.mp4](file:///c:/Users/shahi/OneDrive/Desktop/douyin/output/nuclear_blast_1min.mp4) (28.81 MB, 60.13s) using ElevenLabs (`sarah` + `laura`).
+5. **CLI & Dashboard Web UI (`dubbing_studio/pipeline.py`, `tools/dashboard_server.py`, `tools/dashboard_ui.html`)**:
+   - Wired `--mode studio` / `--dubbing-studio`, `--speakers`, and `--demucs-model` into [dubbing_studio/pipeline.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/dubbing_studio/pipeline.py).
+   - Added `/api/studio/*` endpoints in [tools/dashboard_server.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/tools/dashboard_server.py) and a **Dubbing Studio** workspace tab in [tools/dashboard_ui.html](file:///c:/Users/shahi/OneDrive/Desktop/douyin/tools/dashboard_ui.html).
+6. **Verification**:
+   - Installed `pyannote.audio` (`4.2.0`) and `sherpa-onnx` (`2.0.3`) in `.venv` and updated [requirements.txt](file:///c:/Users/shahi/OneDrive/Desktop/douyin/requirements.txt).
+   - Verified via [tests/test_dubbing_studio_mode.py](file:///c:/Users/shahi/OneDrive/Desktop/douyin/tests/test_dubbing_studio_mode.py) (`ALL STUDIO MODE TESTS PASSED`).
+
 ### [2026-11-24] Full Custom Pipeline: Italian Parmesan Bank Collateral Douyin Video
 1. **Target Video**:
    - URL: `https://www.douyin.com/jingxuan?modal_id=7700869104172846345` (Clean slug: `视频 - 舌尖.味纪 - 世界上唯一一种除了吃还能抵押银`).
@@ -2338,3 +2414,58 @@ This document logs all architectural decisions, code changes, pipeline updates, 
   - Compiled master `output/batch1_20261125/metadata/metadata.json`, copied all 20 `.mp4`s + `metadata.json` to Google Drive (`G:\My Drive\douyin\final_videos\batch1_20261125\`), and synced SQLite -> Supabase (`184/184` videos, `8/8` movies).
 - **Batch 2 (`batch2_20261125`)**:
   - Started download & local Whisper transcription of 21 URLs into `input/batch2_20261125/` and `output/batch2_20261125/subtitles/`.
+
+
+## Session: 2026-11-26 (Afternoon) - Batch 2 Complete (21/21), AMD AMF + Vulkan GPU Integration
+- **Batch 2 (`batch2_20261125`)**:
+  - Downloaded & locally Whisper-transcribed all **21 / 21** Douyin cartoon recap URLs, authored all 21 English SRTs + movie metadata JSONs (zero Gemini API calls), and rendered all 21 videos with ElevenLabs `roger`, `--movie` mode, 2-channel stereo AAC, and `<= 49` char filenames.
+  - Compiled master `output/batch2_20261125/metadata/metadata.json`, copied all 21 `.mp4`s + `metadata.json` to Google Drive (`G:\My Drive\douyin\batch2_20261125\`), moved Batch 1 into `G:\My Drive\douyin\batch1_20261125\`, and synced SQLite -> Supabase.
+- **AMD RX 6550M GPU Acceleration (`dubbing_studio/block_aligner.py`, `dubbing_studio/transcriber.py`)**:
+  - Added `_ffmpeg_probe_encoder()` + `h264_amf` hardware encoding fallback and `_ffmpeg_vulkan_filter_dev()` (`scale_vulkan` + `gblur_vulkan` + `overlay_vulkan` on Vulkan device 1) in `dubbing_studio/block_aligner.py`.
+  - Integrated `tools/whisper_vulkan/whisper-cli.exe` (`ggml-large-v3-turbo-q5_0.bin`, Vulkan device 1) in `dubbing_studio/transcriber.py` (verified `23.5s` vs `~55s` CPU).
+- **Audio & Dependencies (`requirements.txt`)**:
+  - Installed `librosa 0.11.0` in `.venv` and added `librosa>=0.10.0` to `requirements.txt`.
+- **Artifacts**:
+  - Created `supabase_schema.excalidraw` and `supabase_schema_diagram.md` documenting the Supabase ER model (`registry_movies`, `video_registry`, `registry_events`, `metricool_accounts`, `social_accounts`, `scheduled_posts`).
+## Session: 2026-11-27 - Batch 3 Complete (21/21) & Metricool Password Sync Fix
+- **Metricool Password Sync Fix (`tools/metricool_camoufox.mjs`)**:
+  - Fixed `main()` overwriting the policy-adjusted Metricool password (`res.password`, e.g. `M<pwd>!`) with the raw input password when syncing to Supabase `social_accounts` and `email_accounts`.
+  - Added `FingerprintGenerator` + `fingerprint.json` freezing in `tools/metricool_camoufox.mjs` and installed `better-sqlite3@11.8.1` in `tools/node_modules/camoufox-js/node_modules` for Node `v20.18.1` ABI compatibility.
+  - Ran `DelilaVermes596895@outlook.in` signup (`social_accounts` ID `76`, `email_accounts` ID `24`, password `Mnhkzgz66376!`; awaiting email activation).
+- **Batch 3 (`batch3_20261127`)**:
+  - Downloaded all **21 / 21** Douyin horror/fantasy recap URLs into `input/batch3_20261127/` with unique `batch3_XX_<video_id>` slugs (preventing filename collision on identical Douyin titles) and transcribed locally via Whisper Vulkan.
+  - Authored all **21 / 21** English `--movie` mode SRTs (`config/movie_pillar_script_guide.md` + `creative-writing-skills`) and metadata JSONs with zero Gemini API calls.
+  - Rendered all **21 / 21** dubbed videos using ElevenLabs `roger` (default voice) and `--movie` mode (`<= 49` char filenames), built master `metadata.json`, copied to `G:\My Drive\douyin\batch3_20261127\`, and synced to Supabase.
+
+## Session: 2026-11-28 - Batch 5 Kids Animation + Batch 4 Indonesian Movie Mode
+- **Background Audio Update (`assets/background_audio/movie explanation/`)**:
+  - Removed 7 previous `.mp3` tracks and converted `WhatsApp Audio 2026-11-27 at 11.49.45 PM.mpeg` to `.mp3` (`102.81s`).
+- **Batch 5 (`batch5_20261127` — Kids' Animation, No Render)**:
+  - Renamed all **21 / 21** `小鳞和砂糖` ocean animation videos (`<= 49` chars), wrote kids' animation `metadata.json`, shifted `.mp4`s to `G:\My Drive\douyin\batch5_20261127\`, registered in `video_registry` + synced to Supabase (`10` movies, `247` videos, `684` events), and generated `metricool_batch5.csv` (with resolved `Picture Url 1`, `Brand name=""`, `Youtube="false"`, `Youtube video for kids="true"`).
+- **Batch 4 (`batch4_20261127` — Indonesian Movie Mode)**:
+  - Updated `dubbing_studio/block_aligner.py` (`el_lang`) to map `Indonesian` -> `language_code="id"` for ElevenLabs.
+  - Updated `.env` with `sk_abb9ef9e39cebdca77f33ac72c868b0ff96eba07fb11a538` and `sk_e915911440106202da4e7f847817dca7f1e0c01cbf92dcbe`.
+  - Authored all **18 / 18** Indonesian `--movie` mode SRTs and metadata JSONs (zero Gemini API calls), rendered all 18 videos with ElevenLabs `roger`, copied to `G:\My Drive\douyin\batch4_20261127\` with master `metadata.json`, and synced to Supabase.
+
+- **Batch 4 CSV & Philippines Batch One (`Philippines Batch One` — Filipino/Tagalog Movie Mode)**:
+  - Generated `metricool_batch4.csv` (`18` rows, `Brand name=""`, `Youtube="false"`) in `output/batch4_20261127/` and `G:\My Drive\douyin\batch4_20261127\`.
+  - Updated `dubbing_studio/block_aligner.py` (`el_lang`) to map `Filipino` / `Tagalog` / `Philippines` -> `language_code="fil"` for ElevenLabs.
+  - Authored all **18 / 18** Filipino `--movie` mode SRTs and metadata JSONs (zero Gemini API calls), rendered all 18 videos into `output/Philippines Batch One/` (keeping `batch4_20261127` untouched), copied to `G:\My Drive\douyin\Philippines Batch One\` with `metadata.json` and `metricool_philippines_batch_one.csv` (`Brand name=""`, `Youtube="false"`), and synced to Supabase.
+
+
+## 2026-11-28 — Roblox 20-Second Vertical (9:16) Animated Short in Blender
+- **Request**: Read the 3 installed Roblox Blender skills (`roblox-animation`, `roblox-blender-modelling`, `animate-roblox-characters`) and generate a 20-second vertical (`9:16`) Roblox-styled animated short in Blender.
+- **Files Created / Used**:
+  - `scratch/build_roblox_short.py` — Blender Python animation & scene builder using the authentic `Blender R6 Rig.blend` (`__PrimaryArmature`), FK limbs, 4-platform obby course with sweeping kill-laser, moving platform, and victory star.
+  - `scratch/roblox_short_20s.blend` — Working `.blend` copy (master rig in `.agents/skills/animate-roblox-characters/assets/external/r6-ik-fk-v222/Blender R6 Rig.blend` preserved untouched).
+  - `tests/test_artifacts/roblox_short_frames/frame_0001.png`–`frame_0600.png` — 600 rendered EEVEE frames (`720x1280`, `9:16`, 30 fps).
+  - `tests/test_artifacts/roblox_short_20s.mp4` — Final 20.0s H.264 MP4 (`2,786 KiB`).
+- **Outcome**: Rendered all 600 frames and encoded `tests/test_artifacts/roblox_short_20s.mp4` cleanly (exit code 0).
+
+## 2026-11-28 — Blender 3D Town Scene with Full Interior (`scratch/town_scene.blend`)
+- **Request**: Model a town in Blender with a few houses, trees, 1–2 big buildings, and a full interior in one house; also answer whether marketplace assets can be imported into Blender.
+- **Files Created**:
+  - `scratch/build_town.py` — Procedural Blender 5.3 scene generator creating roads, sidewalks, street lamps, 4 houses (including `HeroHouse_Interior` with living room, kitchen/dining, and bedroom + toggleable `HeroHouse_Roof`), 2 big buildings (6-story office tower + 3-story brick Town Hall with clock tower), 18 leafy & pine trees, and a fountain park plaza.
+  - `scratch/town_scene.blend` — Saved Blender town scene.
+  - `tests/test_artifacts/town_previews/{town_aerial,town_street,house_interior_top,house_interior_room}.png` — 4 rendered EEVEE preview views.
+- **Outcome**: All 4 views rendered cleanly (exit code 0). Verified MCP `search_assets` / `import_asset` supports Poly Haven, Sketchfab, and Poly Pizza once Blender's MCP server is connected on `localhost:9876`.

@@ -53,7 +53,7 @@ def build_row(headers: list[str], title: str, sched_dt: datetime, drive_url: str
         "Instagram": "true",
         "Pinterest": "false",
         "TikTok": "true",
-        "Youtube": "true",
+        "Youtube": "false",
         "Threads": "true",
         "Bluesky": "false",
         "Picture Url 1": drive_url,

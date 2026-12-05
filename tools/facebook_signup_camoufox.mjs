@@ -50,11 +50,15 @@ import { Camoufox } from "./node_modules/camoufox-js/dist/index.js";
 import { FingerprintGenerator } from "./node_modules/fingerprint-generator/index.mjs";
 import { logToSupabase } from "./supabase_logger.mjs";
 import { runMetricoolSignUpFlow, ensureMetricoolPasswordPolicy } from "./metricool_camoufox.mjs";
+import { camoufoxLaunchOverrides, resolveProxyTimezone } from "./camoufox_env.mjs";
 const FP_GENERATOR = new FingerprintGenerator({ browsers: ["firefox"], operatingSystems: ["windows"] });
 let activePage = null;
 
-// Pinned Camoufox User-Agent for 100% Wire/DOM Parity with C++ Engine
-const CAMOUFOX_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0";
+// Pinned Camoufox User-Agent for 100% Wire/DOM Parity with C++ Engine.
+// Derived from the actual launched build so the UA can never drift from the
+// TLS/HTTP stack again (a 152 UA on a 158 build is a detectable mismatch).
+const CAMOUFOX_FF_VERSION = camoufoxLaunchOverrides().ff_version || "158";
+const CAMOUFOX_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${CAMOUFOX_FF_VERSION}.0) Gecko/20100101 Firefox/${CAMOUFOX_FF_VERSION}.0`;
 
 // Verified Camoufox Windows GPU pool (from camoufox-js webgl_data.db)
 const GPU_CONFIGURATIONS = [
@@ -1282,8 +1286,13 @@ function saveRegisteredAccount(record) {
       status: record.status || "ACTIVE",
       details: {
         created_at: record.created_at,
+        account_created_at: record.account_created_at,
         full_name: `${record.first_name} ${record.last_name}`,
-        dob: `${record.dob_day} ${record.dob_month} ${record.dob_year}`
+        dob: `${record.dob_day} ${record.dob_month} ${record.dob_year}`,
+        gender: record.gender,
+        page_name: record.page_name,
+        page_url: record.page_url,
+        proxy_ip: record.proxy_ip
       }
     }).catch(() => { });
   } catch (err) {
@@ -2481,9 +2490,13 @@ async function run() {
 
   const derivedTz = deriveTimezoneFromProxy(effectiveProxy);
   const explicitTz = getArg("--timezone");
-  const chosenTz = explicitTz || (effectiveProxy.includes("-cc-") ? derivedTz.tz : (persona?.timezone || derivedTz.tz));
-  const chosenRegion = effectiveProxy.includes("-cc-") ? derivedTz.region : (persona?.["locale:region"] || derivedTz.region);
-  const chosenLang = effectiveProxy.includes("-cc-") ? derivedTz.lang : (persona?.["locale:language"] || derivedTz.lang);
+  // Resolve the real exit timezone through the proxy so the persona can never
+  // disagree with the IP the browser uses. Env override wins (combo runner).
+  const geo = await resolveProxyTimezone(effectiveProxy, derivedTz);
+  const chosenTz = explicitTz || process.env.CAMOUFOX_TIMEZONE || geo.tz;
+  const chosenRegion = process.env.CAMOUFOX_REGION || geo.region;
+  const chosenLang = geo.lang || derivedTz.lang;
+  console.log(`[Camoufox] Timezone source: ${explicitTz ? "--timezone flag" : geo.source} -> ${chosenTz} (${chosenRegion})${geo.ip ? ` via exit IP ${geo.ip}` : ""}`);
 
   if (persona && (persona.timezone !== chosenTz || persona["locale:region"] !== chosenRegion)) {
     persona.timezone = chosenTz;
@@ -2617,6 +2630,7 @@ async function run() {
     screen: { maxWidth: scr.width, maxHeight: scr.height },
     fingerprint,
     locale: "en-US",
+    ...camoufoxLaunchOverrides(),
     firefox_user_prefs: {
       "gfx.webrender.program-binary-disk": false,
       "intl.accept_languages": "en-US, en",
@@ -2637,10 +2651,10 @@ async function run() {
       "canvas:aaCapOffset": false,
       "audio:seed": persona["audio:seed"],
       "fonts:spacing_seed": persona["fonts:spacing_seed"],
-      timezone: chosenTz,
-      "locale:region": chosenRegion,
+      timezone: process.env.CAMOUFOX_TIMEZONE || chosenTz,
+      "locale:region": process.env.CAMOUFOX_REGION || chosenRegion,
       "locale:language": chosenLang,
-      "locale:all": `${chosenLang}-${chosenRegion}, ${chosenLang}`,
+      "locale:all": `${chosenLang}-${process.env.CAMOUFOX_REGION || chosenRegion}, ${chosenLang}`,
     },
     proxy: parsedProxy,
   };
@@ -2654,7 +2668,9 @@ async function run() {
   }
 
   const browser = await Camoufox(browserConfig);
-  const context = (browser.contexts && browser.contexts().length > 0) ? browser.contexts()[0] : null;
+  // Camoufox() returns a BrowserContext (not a Browser): it has pages()/newPage()
+  // but no contexts(). Falling back to the object itself keeps combo mode working.
+  const context = (browser.contexts && browser.contexts().length > 0) ? browser.contexts()[0] : browser;
   if (context) {
     await context.addCookies([
       {
@@ -2819,7 +2835,9 @@ async function run() {
     const currentUrl = page.url();
     const hasOtpInput = (await page.locator("input[name='code'], input[aria-label*='code' i], input[placeholder*='code' i], input[placeholder*='Confirmation code' i]").count()) > 0;
     const isAlreadyAtOtp = currentUrl.includes("confirmemail") || currentUrl.includes("checkpoint") || hasOtpInput;
-    const isAlreadyLoggedIn = currentUrl.includes("facebook.com") && !currentUrl.includes("reg") && !currentUrl.includes("login") && !isAlreadyAtOtp && (await page.locator("[aria-label='Menu']").count()) > 0;
+    const fbCookies = await context.cookies("https://www.facebook.com").catch(() => []);
+    const hasFbSession = fbCookies.some((c) => c.name === "c_user" && c.value);
+    const isAlreadyLoggedIn = hasFbSession || (currentUrl.includes("facebook.com") && !currentUrl.includes("reg") && !currentUrl.includes("login") && !isAlreadyAtOtp && (await page.locator("[aria-label='Menu']").count()) > 0);
 
     if (isAlreadyLoggedIn) {
       console.log(`[Facebook] Already logged in at: ${currentUrl}. Proceeding directly to Page creation...`);
@@ -3028,6 +3046,23 @@ async function run() {
 
       await page.waitForTimeout(2000);
 
+      // If the form is still on /reg with no OTP input, the click did not land.
+      const stillOnForm = page.url().includes("/reg")
+        && (await page.locator("input[name='code'], input[placeholder*='code' i]").count()) === 0;
+      if (stillOnForm) {
+        console.warn("[Facebook] Submit did not transition; retrying with a direct click...");
+        await submitBtn.click({ force: true }).catch(() => { });
+        await page.waitForTimeout(2500);
+        if (page.url().includes("/reg")) {
+          await page.evaluate(() => {
+            const btn = Array.from(document.querySelectorAll("button, [role='button']"))
+              .find((b) => (b.innerText || "").trim().toLowerCase() === "submit");
+            if (btn) btn.click();
+          }).catch(() => { });
+          await page.waitForTimeout(2500);
+        }
+      }
+
       // Post-Submit check: verify if Facebook rejected the form due to missing email or gender
       const postSubmitError = await page.evaluate(() => {
         const txt = (document.body && document.body.innerText) || "";
@@ -3095,8 +3130,12 @@ async function run() {
     }
 
     // 6. Handle OTP challenge (Mandatory Confirmation Gate per User Rule #5)
+    let otpRes = null;
+    if (isAlreadyLoggedIn) {
+      console.log("[Facebook] Existing session detected - skipping OTP confirmation gate.");
+    } else {
     console.log("[Facebook] Step 19: Handling OTP Confirmation Code Challenge...");
-    const otpRes = await handleOtpChallenge(page, email, clientId, refreshToken, startedAt);
+    otpRes = await handleOtpChallenge(page, email, clientId, refreshToken, startedAt);
     if (!otpRes || !otpRes.success) {
       console.error("=".repeat(70));
       console.error("[Facebook] ❌ OTP CONFIRMATION FAILED OR NOT ENTERED.");
@@ -3126,6 +3165,26 @@ async function run() {
       if (browser) await browser.close().catch(() => { });
       process.exit(1);
     }
+    }
+
+    // Record the confirmed account immediately. If 2FA or page creation hangs
+    // or the run is stopped, the account still exists in Supabase.
+    await logToSupabase({
+      platform: "Facebook",
+      email,
+      username: fullName,
+      password,
+      profile_url: `https://www.facebook.com/${email.split("@")[0]}`,
+      full_mail_string: accountArg || "",
+      proxy: effectiveProxy,
+      status: "CONFIRMED",
+      details: {
+        stage: "otp_confirmed",
+        dob: dobObj.formatted,
+        gender: randomGender,
+        account_created_at: new Date().toISOString(),
+      },
+    }).catch(() => { });
 
     // Capture exit IP after OTP
     await captureExitIp(page, "post_otp");
@@ -3171,6 +3230,43 @@ async function run() {
       });
       console.log("[Facebook] Automation strictly ABORTED due to account suspension.");
       console.log("[Facebook] >>> SESSION IS LIVE ON YOUR SCREEN <<<");
+
+      // Combo mode: a suspended Facebook account must not block the Metricool
+      // registration. Continue in the same browser context and profile.
+      if (isCombo && context) {
+        console.log("[Combo Mode] Facebook suspended - continuing to Metricool in the same session...");
+        try {
+          const metricoolPage = await context.newPage();
+          activePage = metricoolPage;
+          await metricoolPage.bringToFront().catch(() => { });
+          const rootMirrorDir = path.resolve("profiles metricool", sanitizeProfileName(email.split("@")[0] || email));
+          const metricoolResult = await runMetricoolSignUpFlow(metricoolPage, context, {
+            email,
+            password,
+            clientId,
+            refreshToken,
+            proxy: effectiveProxy,
+            profileDir,
+            rootMirrorDir,
+          });
+          console.log(`[Combo Mode] Metricool status: ${metricoolResult?.status || "unknown"}`);
+          console.log(`[Combo Mode] Metricool dashboard: ${metricoolResult?.dashboard_url || "unknown"}`);
+        } catch (comboErr) {
+          console.error(`[Combo Mode Error] Metricool step failed: ${comboErr.message}`);
+        }
+      }
+
+      // Keep the merged session alive so the user can inspect both tabs.
+      if (!headless) {
+        console.log("\n" + "=".repeat(75));
+        console.log("[Combo Mode] >>> MERGED SESSION IS ACTIVE ON YOUR SCREEN <<<");
+        console.log("[Combo Mode] Browser will remain open. Close the window when you are done.");
+        console.log("=".repeat(75) + "\n");
+        await new Promise((resolve) => {
+          browser.on("close", resolve);
+          if (context) context.on("close", resolve);
+        });
+      }
       return;
     }
 

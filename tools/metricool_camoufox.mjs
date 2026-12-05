@@ -19,13 +19,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Import camoufox-js from local node_modules
+// Import camoufox-js and fingerprint-generator from local node_modules
 import { Camoufox } from "./node_modules/camoufox-js/dist/index.js";
+import { FingerprintGenerator } from "./node_modules/fingerprint-generator/index.js";
 import { logToSupabase } from "./supabase_logger.mjs";
+import { camoufoxLaunchOverrides } from "./camoufox_env.mjs";
 
 // Parse CLI arguments
 const args = process.argv.slice(2);
@@ -156,6 +159,34 @@ function deriveTimezoneFromProxy(proxyStr) {
   if (p.includes("-cc-gb") || p.includes("-cc-uk") || p.includes("london")) return { tz: "Europe/London", region: "GB", lang: "en" };
   if (p.includes("-cc-de") || p.includes("germany") || p.includes("berlin")) return { tz: "Europe/Berlin", region: "DE", lang: "en" };
   return { tz: "America/Chicago", region: "US", lang: "en" };
+}
+
+// Resolve the timezone from the proxy's real exit IP, so the persona can never
+// disagree with the IP the browser actually uses. Falls back to the string
+// hints in deriveTimezoneFromProxy when the lookup fails.
+function resolveProxyTimezone(proxyStr) {
+  try {
+    const clean = String(proxyStr || "").trim().replace(/^https?:\/\//i, "");
+    if (clean) {
+      const out = execFileSync("curl", [
+        "-s", "-m", "15", "-x", `http://${clean}`,
+        "https://ip.oxylabs.io/location",
+      ], { encoding: "utf-8", timeout: 20000, windowsHide: true });
+      const data = JSON.parse(out);
+      const providers = data.providers || {};
+      const tz = providers.maxmind?.time_zone_identifier
+        || providers.dbip?.time_zone_identifier
+        || providers.ip2location?.time_zone_identifier
+        || "";
+      const country = String(providers.maxmind?.country || providers.dbip?.country || "").toUpperCase();
+      if (tz) {
+        return { tz, region: country || "US", lang: "en", ip: data.ip || "", source: "proxy-geoip" };
+      }
+    }
+  } catch (e) {
+    console.warn(`[Timezone] Proxy geo lookup failed (${e.message}); using proxy string hints.`);
+  }
+  return { ...deriveTimezoneFromProxy(proxyStr), source: "proxy-string" };
 }
 
 const OUTPUT_PROFILES_DIR = path.resolve("output", "profiles metricool");
@@ -322,50 +353,69 @@ async function getMsAccessToken(cId, rToken) {
 }
 
 async function pollOutlookVerification(cId, rToken, maxWaitSec = 60) {
-  console.log("[Camoufox] Polling Outlook inbox for verification email...");
+  console.log(`[Camoufox] Polling Outlook inbox for verification email (up to ${maxWaitSec}s)...`);
   const startTime = Date.now();
+  let lastNote = 0;
 
   while (Date.now() - startTime < maxWaitSec * 1000) {
     try {
       const { token, isOutlookApi } = await getMsAccessToken(cId, rToken);
-      const url = isOutlookApi
-        ? "https://outlook.office.com/api/v2.0/me/messages?$top=5&$select=Subject,BodyPreview,Body&$orderby=ReceivedDateTime%20desc"
-        : "https://graph.microsoft.com/v1.0/me/messages?$top=5&$select=subject,bodyPreview,body&$orderby=receivedDateTime%20desc";
-      const resp = await fetch(url, {
-        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      });
-      const data = await resp.json();
-      const messages = data.value || [];
+      const base = isOutlookApi
+        ? "https://outlook.office.com/api/v2.0/me"
+        : "https://graph.microsoft.com/v1.0/me";
+      // Metricool mail can land in Junk, so scan both folders.
+      const folders = isOutlookApi
+        ? ["/messages", "/MailFolders('JunkEmail')/messages"]
+        : ["/messages", "/mailFolders('junkemail')/messages"];
+      const select = isOutlookApi
+        ? "$top=20&$select=Subject,BodyPreview,Body&$orderby=ReceivedDateTime%20desc"
+        : "$top=20&$select=subject,bodyPreview,body&$orderby=receivedDateTime%20desc";
 
-      for (const m of messages) {
-        const subject = m.Subject || m.subject || "";
-        const preview = m.BodyPreview || m.bodyPreview || "";
-        const bodyObj = m.Body || m.body;
-        const content = typeof bodyObj === "object" ? (bodyObj.Content || bodyObj.content || "") : (bodyObj || "");
-        const full = `${subject} ${preview} ${content}`;
+      for (const folder of folders) {
+        const resp = await fetch(`${base}${folder}?${select}`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        const messages = data.value || [];
 
-        if (full.toLowerCase().includes("metricool")) {
-          console.log(`[Camoufox] Received Outlook email: '${subject}'`);
+        for (const m of messages) {
+          const subject = m.Subject || m.subject || "";
+          const preview = m.BodyPreview || m.bodyPreview || "";
+          const bodyObj = m.Body || m.body;
+          const content = typeof bodyObj === "object" ? (bodyObj.Content || bodyObj.content || "") : (bodyObj || "");
+          const full = `${subject} ${preview} ${content}`;
 
-          // 1. Activation link
-          const linkMatch = (content || preview).match(/https?:\/\/[^\s"'<>]*(?:verify|confirm|activate|register|token)[^\s"'<>]*/i);
-          if (linkMatch) {
-            const cleanLink = linkMatch[0].replace(/&amp;/g, "&");
-            return { type: "link", data: cleanLink };
-          }
+          if (full.toLowerCase().includes("metricool")) {
+            console.log(`[Camoufox] Received Outlook email: '${subject}'`);
 
-          // 2. OTP Code
-          const codeMatch = full.match(/\b(\d{6})\b/);
-          if (codeMatch) {
-            return { type: "code", data: codeMatch[1] };
+            // 1. Activation link: prefer verify/confirm/activate/token, then any
+            //    metricool.com URL (the mail also carries logo/footer links).
+            const linkMatch = (content || preview).match(/https?:\/\/[^\s"'<>]*(?:verify|confirm|activate|token|register)[^\s"'<>]*/i)
+              || (content || preview).match(/https?:\/\/[^\s"'<>]*metricool\.com[^\s"'<>]*/i);
+            if (linkMatch) {
+              const cleanLink = linkMatch[0].replace(/&amp;/g, "&");
+              return { type: "link", data: cleanLink };
+            }
+
+            // 2. OTP Code
+            const codeMatch = full.match(/\b(\d{6})\b/);
+            if (codeMatch) {
+              return { type: "code", data: codeMatch[1] };
+            }
           }
         }
       }
     } catch (err) {
-      console.warn(`[Camoufox] Outlook poll note: ${err.message}`);
+      if (Date.now() - lastNote > 15000) {
+        console.warn(`[Camoufox] Outlook poll note: ${err.message}`);
+        lastNote = Date.now();
+      }
     }
     await new Promise((r) => setTimeout(r, 4000));
   }
+  console.warn("[Camoufox] No Metricool verification email found in the polling window.");
   return null;
 }
 
@@ -689,7 +739,7 @@ export async function runMetricoolSignUpFlow(page, context, options = {}) {
   // Poll verification (Temp-Mail or Outlook)
   let verification = null;
   if (flowClientId && flowRefreshToken) {
-    verification = await pollOutlookVerification(flowClientId, flowRefreshToken, 60);
+    verification = await pollOutlookVerification(flowClientId, flowRefreshToken, 180);
   } else {
     verification = await pollTempMailVerification(flowEmail, 60);
   }
@@ -697,7 +747,22 @@ export async function runMetricoolSignUpFlow(page, context, options = {}) {
   if (verification && verification.type === "link") {
     console.log(`[Camoufox] Navigating to activation link: ${verification.data}...`);
     await safeGoto(page, verification.data);
-    await page.waitForTimeout(5000);
+    // The activation page normally redirects into the app. Wait for that
+    // redirect (or a manual Activate/Continue button) before looking for the
+    // onboarding survey, otherwise the survey is missed entirely.
+    await page.waitForFunction(
+      () => !location.href.includes("activate-user"),
+      null,
+      { timeout: 30000 },
+    ).catch(() => { });
+    await page.waitForTimeout(3000);
+    const activateBtn = page.locator("button:has-text('Activate'), button:has-text('Continue'), a:has-text('Continue'), button:has-text('Go to Metricool')").first();
+    if ((await activateBtn.count()) > 0 && (await activateBtn.isVisible().catch(() => false))) {
+      console.log("[Camoufox] Clicking activation continue button...");
+      await activateBtn.click({ force: true }).catch(() => { });
+      await page.waitForTimeout(5000);
+    }
+    console.log(`[Camoufox] Post-activation URL: ${page.url()}`);
   } else if (verification && verification.type === "code") {
     console.log(`[Camoufox] Injecting 6-digit OTP code: ${verification.data}...`);
     await page.evaluate((otp) => {
@@ -727,7 +792,7 @@ export async function runMetricoolSignUpFlow(page, context, options = {}) {
   }
 
   // Complete all 4 onboarding survey dialogs (with randomized survey cards)
-  await handleMetricoolOnboarding(page);
+  await handleMetricoolOnboarding(page, 90000);
 
   // Capture session details & cookies
   const finalUrl = page.url();
@@ -813,17 +878,51 @@ async function main() {
   }
 
   const stem = email ? email.split("@")[0].replace(/[^\w\-]/g, "_") : "default";
-  const profileDir = path.resolve(profileDirArg || path.join(OUTPUT_PROFILES_DIR, stem));
+  
+  // Smart profile directory resolution
+  let chosenProfileDir = profileDirArg;
+  if (!chosenProfileDir) {
+    const unifiedDir = path.resolve("output", "profiles", stem);
+    const metricoolDir = path.resolve(OUTPUT_PROFILES_DIR, stem);
+    if (fs.existsSync(unifiedDir)) {
+      chosenProfileDir = unifiedDir;
+    } else if (fs.existsSync(metricoolDir)) {
+      chosenProfileDir = metricoolDir;
+    } else {
+      chosenProfileDir = metricoolDir;
+    }
+  }
+  const profileDir = path.resolve(chosenProfileDir);
   const rootMirrorDir = path.resolve(ROOT_PROFILES_DIR, stem);
 
   fs.mkdirSync(profileDir, { recursive: true });
   fs.mkdirSync(rootMirrorDir, { recursive: true });
 
+  // Check saved proxy in registries if not explicitly passed
+  let resolvedProxy = proxyArg;
+  if (!getArg("--proxy")) {
+    const fbRegFile = path.resolve("output", "facebook_registered_accounts.json");
+    if (fs.existsSync(fbRegFile)) {
+      try {
+        const fbList = JSON.parse(fs.readFileSync(fbRegFile, "utf-8"));
+        const match = Array.isArray(fbList) && fbList.find(a => (a.email || "").toLowerCase() === (email || "").toLowerCase() || (a.email || "").split("@")[0] === stem);
+        if (match && match.proxy_used) {
+          resolvedProxy = match.proxy_used;
+          console.log(`[Camoufox] Reusing saved proxy from Facebook accounts registry: ${resolvedProxy.replace(/^.*@/, "***@")}`);
+        }
+      } catch (e) { }
+    }
+  }
+
   const explicitTz = getArg("--timezone");
-  const derivedTz = deriveTimezoneFromProxy(proxyArg);
-  const chosenTz = explicitTz || (proxyArg.includes("-cc-") ? derivedTz.tz : derivedTz.tz);
-  const chosenRegion = derivedTz.region;
-  const chosenLang = derivedTz.lang;
+  // Pin the sticky session once, then resolve the timezone from that exact
+  // session's exit IP so the persona and the browser can never disagree.
+  const effectiveProxy = ensureStickyProxy(resolvedProxy, email);
+  const geo = await resolveProxyTimezone(effectiveProxy);
+  const chosenTz = explicitTz || geo.tz;
+  const chosenRegion = geo.region;
+  const chosenLang = geo.lang;
+  console.log(`[Camoufox] Timezone source: ${explicitTz ? "--timezone flag" : geo.source} -> ${chosenTz} (${chosenRegion})${geo.ip ? ` via exit IP ${geo.ip}` : ""}`);
 
   const personaPath = path.join(profileDir, "persona.json");
   let persona = null;
@@ -847,6 +946,20 @@ async function main() {
   console.log(`[Camoufox] HEADLESS:     ${headless}`);
   console.log("=".repeat(60));
 
+  const fingerprintPath = path.join(profileDir, "fingerprint.json");
+  let fingerprint = null;
+  if (fs.existsSync(fingerprintPath)) {
+    try {
+      const fp = JSON.parse(fs.readFileSync(fingerprintPath, "utf-8"));
+      if (fp && fp.navigator && fp.screen) fingerprint = fp;
+    } catch (e) { }
+  }
+  if (!fingerprint) {
+    const fg = new FingerprintGenerator({ browsers: ["firefox"], operatingSystems: ["windows"] });
+    fingerprint = fg.getFingerprint({ operatingSystems: ["windows"] }).fingerprint;
+    try { fs.writeFileSync(fingerprintPath, JSON.stringify(fingerprint, null, 2), "utf-8"); } catch (e) { }
+  }
+
   console.log("[Camoufox] Launching Camoufox anti-detect browser (Windows OS fingerprint & humanized cursor)...");
   const browserConfig = {
     user_data_dir: profileDir,
@@ -856,8 +969,22 @@ async function main() {
     block_webrtc: true,
     i_know_what_im_doing: true,
     exclude_addons: ["UBO"],
-    locale: "en-US",
+    screen: fingerprint?.screen ? { maxWidth: fingerprint.screen.width, maxHeight: fingerprint.screen.height } : undefined,
+    fingerprint,
+    locale: `${chosenLang}-${chosenRegion}`,
     geoip: false,
+    ...camoufoxLaunchOverrides(),
+    config: {
+      timezone: process.env.CAMOUFOX_TIMEZONE || chosenTz,
+      "locale:region": process.env.CAMOUFOX_REGION || chosenRegion,
+      "locale:language": chosenLang,
+      "locale:all": `${chosenLang}-${process.env.CAMOUFOX_REGION || chosenRegion}, ${chosenLang}`,
+      ...(persona && persona["canvas:seed"] ? {
+        "canvas:seed": persona["canvas:seed"],
+        "audio:seed": persona["audio:seed"],
+        "fonts:spacing_seed": persona["fonts:spacing_seed"],
+      } : {}),
+    },
     firefox_user_prefs: {
       "gfx.webrender.program-binary-disk": false,
       "intl.accept_languages": "en-US, en",
@@ -871,17 +998,13 @@ async function main() {
       "network.http.connection-retry-timeout": 1500,
     },
   };
-  const effectiveProxy = ensureStickyProxy(proxyArg, email);
   const parsedProxy = parseProxy(effectiveProxy);
   if (parsedProxy) {
     console.log(`[Camoufox] Activating Residential Sticky Proxy: ${parsedProxy.server} (User: ${parsedProxy.username})...`);
     browserConfig.proxy = parsedProxy;
-    if (exitIp) {
-      console.log(`[Camoufox] Pinned verified exit IP: ${exitIp} (local GeoIP database alignment)`);
-      browserConfig.geoip = exitIp;
-    } else {
-      browserConfig.geoip = false; // Timezone & locale already explicitly aligned above; avoids external Impit IP check timeouts
-    }
+    // Timezone & locale are already explicitly aligned via resolveProxyTimezone above;
+    // keep geoip disabled so camoufox-js does not exit on missing local GeoIP MMDB.
+    browserConfig.geoip = false;
   }
 
   // Clear stale runtime locks and temporary caches
@@ -893,10 +1016,29 @@ async function main() {
   }
 
   const context = await Camoufox(browserConfig);
+  console.log("[Camoufox] Browser launched and connected.");
 
+  console.log("[Camoufox] Resolving page...");
   const page = (context.pages && context.pages().length > 0) ? context.pages()[0] : await context.newPage();
-  await page.setViewportSize({ width: 1280, height: 850 }).catch(() => {});
+  console.log(`[Camoufox] Page ready: ${page.url()}`);
+  // setViewportSize can hang indefinitely on Firefox when a proxy is attached.
+  // Camoufox already sizes the window from the persona screen config, so this is
+  // best-effort only and must never block the run.
+  await Promise.race([
+    page.setViewportSize({ width: 1280, height: 850 }).catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]);
+  console.log("[Camoufox] Viewport step done.");
   await page.bringToFront().catch(() => {});
+  console.log("[Camoufox] Page focused.");
+
+  const browserTz = await page.evaluate(() => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) { return ""; }
+  }).catch(() => "");
+  if (browserTz) {
+    const match = browserTz === chosenTz ? "OK" : "MISMATCH";
+    console.log(`[Camoufox] Browser timezone: ${browserTz} (expected ${chosenTz}) -> ${match}`);
+  }
 
   if (!hasFlag("--skip-warmup")) {
     await warmupOrganicBrowsing(page);
@@ -939,11 +1081,14 @@ async function main() {
         password,
         clientId,
         refreshToken,
-        proxy: proxyArg,
+        proxy: effectiveProxy,
         profileDir,
         rootMirrorDir,
         tempToken,
       });
+      if (res && res.password) {
+        password = res.password;
+      }
       console.log(`[Camoufox] Automated Metricool signup completed with status: ${res.status}`);
     }
 

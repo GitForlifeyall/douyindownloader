@@ -28,7 +28,15 @@
           <span>ACCOUNT STUDIO</span>
           <span class="text-[10px] bg-blue-500/20 text-blue-400 font-semibold px-2 py-0.5 rounded-full border border-blue-500/30">NATIVE</span>
         </h1>
-        <p class="text-[11px] text-slate-400">Instagram • Facebook • Metricool Automated Creator</p>
+        <p class="text-[11px] text-slate-400">Instagram • Facebook • Metricool • Dubbing Studio</p>
+      </div>
+      <div class="ml-4 flex items-center bg-slate-800/80 rounded-lg p-1 border border-slate-700/70 text-xs">
+        <button id="tabAccountBtn" onclick="switchWorkspaceTab('account')" class="px-3 py-1 rounded-md bg-blue-600 text-white font-semibold transition">
+          <i class="fa-solid fa-users-gear mr-1"></i>Account Studio
+        </button>
+        <button id="tabStudioBtn" onclick="switchWorkspaceTab('studio')" class="px-3 py-1 rounded-md text-slate-300 hover:text-white transition">
+          <i class="fa-solid fa-microphone-lines mr-1"></i>Dubbing Studio
+        </button>
       </div>
     </div>
 
@@ -52,7 +60,7 @@
   </header>
 
   <!-- Main Workspace -->
-  <div class="flex-1 flex overflow-hidden">
+  <div id="accountWorkspace" class="flex-1 flex overflow-hidden">
     
     <!-- Left Configuration Panel -->
     <div class="w-[480px] border-r border-slate-800/80 p-5 overflow-y-auto space-y-5 bg-slate-950/40">
@@ -318,6 +326,116 @@
         </div>
       </div>
 
+    </div>
+  </div>
+
+  <!-- Dubbing Studio Workspace (ElevenLabs Dubbing Studio Clone) -->
+  <div id="studioWorkspace" class="hidden flex-1 flex overflow-hidden">
+    <!-- Left Sidebar: Launcher + Project Selector + Speaker Cards -->
+    <div class="w-[410px] border-r border-slate-800/80 p-4 overflow-y-auto space-y-4 bg-slate-950/40 select-text">
+      <div class="glass rounded-xl p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-semibold text-purple-300 flex items-center space-x-2">
+            <i class="fa-solid fa-wand-magic-sparkles"></i>
+            <span>New Dubbing Studio Job</span>
+          </span>
+          <span class="text-[10px] text-slate-400">HTDemucs FT • Whisper • Pyannote</span>
+        </div>
+        <input id="studioUrlInput" type="text" placeholder="Douyin/TikTok URL or local input/*.mp4 path" class="w-full glass-input text-xs text-slate-200 p-2 rounded">
+        <div class="grid grid-cols-3 gap-2 text-xs">
+          <div>
+            <label class="text-[10px] text-slate-400 block mb-0.5">Language</label>
+            <input id="studioLangInput" type="text" value="Hindi" class="w-full glass-input text-xs text-slate-200 p-1.5 rounded">
+          </div>
+          <div>
+            <label class="text-[10px] text-slate-400 block mb-0.5">TTS Provider</label>
+            <select id="studioEngineSelect" class="w-full glass-input text-xs text-slate-200 p-1.5 rounded">
+              <option value="elevenlabs" selected>ElevenLabs</option>
+              <option value="google">Google Gemini</option>
+              <option value="sarvam">Sarvam AI</option>
+              <option value="omnivoice">OmniVoice</option>
+              <option value="kokoro">Kokoro</option>
+            </select>
+          </div>
+          <div>
+            <label class="text-[10px] text-slate-400 block mb-0.5">Speakers (Opt)</label>
+            <input id="studioSpeakersInput" type="number" min="1" max="10" placeholder="Auto" class="w-full glass-input text-xs text-slate-200 p-1.5 rounded">
+          </div>
+        </div>
+        <div class="flex items-center justify-between text-xs pt-1">
+          <label class="flex items-center space-x-2 text-slate-300 cursor-pointer">
+            <input id="studioMovieToggle" type="checkbox" checked class="rounded bg-slate-800 border-slate-600">
+            <span>Movie Crop &amp; Reels Canvas</span>
+          </label>
+          <button onclick="startStudioJob()" class="px-3 py-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-semibold shadow">
+            <i class="fa-solid fa-play mr-1"></i>Run Studio
+          </button>
+        </div>
+      </div>
+
+      <div class="glass rounded-xl p-4 space-y-2.5">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-semibold text-slate-300 flex items-center space-x-2">
+            <i class="fa-solid fa-folder-open text-blue-400"></i>
+            <span>Studio Projects</span>
+          </span>
+          <button onclick="loadStudioProjects()" class="text-[11px] text-blue-400 hover:underline">Refresh</button>
+        </div>
+        <select id="studioProjectSelect" onchange="loadStudioProject(this.value)" class="w-full glass-input text-xs text-slate-200 p-2 rounded">
+          <option value="">Select a studio project...</option>
+        </select>
+        <div class="flex items-center space-x-2">
+          <button onclick="exportStudioProject()" id="studioExportBtn" class="flex-1 py-2 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/30 text-xs font-semibold">
+            <i class="fa-solid fa-film mr-1"></i>Export Final Video
+          </button>
+          <button onclick="previewStudioFinalVideo()" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs">
+            <i class="fa-solid fa-eye"></i>
+          </button>
+        </div>
+        <div id="studioStatusMsg" class="text-[11px] text-slate-400"></div>
+      </div>
+
+      <div class="glass rounded-xl p-4 space-y-2.5">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-semibold text-slate-300 flex items-center space-x-2">
+            <i class="fa-solid fa-users text-amber-400"></i>
+            <span>Speaker Cards (Male / Female Voices)</span>
+          </span>
+        </div>
+        <div id="studioSpeakersList" class="space-y-2.5 text-xs">
+          <div class="text-slate-500">Load a project to configure speaker voices.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Workspace: Video Preview + Side-by-Side Clips Timeline -->
+    <div class="flex-1 flex flex-col bg-slate-950 p-4 space-y-3 overflow-hidden select-text">
+      <div class="glass rounded-xl p-3 flex items-center space-x-4">
+        <video id="studioVideoPlayer" controls class="h-44 w-72 bg-black rounded-lg border border-slate-800 object-contain"></video>
+        <div class="flex-1 space-y-2">
+          <div class="flex items-center justify-between">
+            <h2 id="studioProjectTitle" class="text-sm font-bold text-slate-100">No Project Loaded</h2>
+            <span id="studioProjectMeta" class="text-[11px] text-slate-400"></span>
+          </div>
+          <div class="flex flex-wrap gap-2 text-[11px]">
+            <button onclick="loadStudioMediaTrack('final_video')" class="px-2.5 py-1 rounded bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-600/30">Preview Final Video</button>
+            <button onclick="loadStudioMediaTrack('source_video')" class="px-2.5 py-1 rounded bg-slate-800 text-slate-300 hover:bg-slate-700">Preview Source Video</button>
+            <button onclick="playStemAudio('no_vocals')" class="px-2.5 py-1 rounded bg-blue-600/20 text-blue-300 border border-blue-500/30 hover:bg-blue-600/30">Stem: No-Vocals BG</button>
+            <button onclick="playStemAudio('speech')" class="px-2.5 py-1 rounded bg-purple-600/20 text-purple-300 border border-purple-500/30 hover:bg-purple-600/30">Stem: Original Speech</button>
+          </div>
+          <audio id="studioStemPlayer" controls class="w-full h-8"></audio>
+        </div>
+      </div>
+
+      <div class="flex-1 glass rounded-xl flex flex-col overflow-hidden">
+        <div class="h-9 border-b border-slate-800/80 px-4 flex items-center justify-between text-xs text-slate-300 bg-slate-900/50">
+          <span><i class="fa-solid fa-scissors mr-1.5 text-purple-400"></i>Timeline Clips &amp; Side-by-Side Script Editor</span>
+          <span id="studioClipsSummary" class="text-[11px] text-slate-400">0 clips</span>
+        </div>
+        <div id="studioClipsContainer" class="flex-1 overflow-y-auto p-3 space-y-2.5 terminal-scroll">
+          <div class="text-xs text-slate-500 p-4 text-center">Select or launch a Dubbing Studio project to edit translations, speaker assignments, and regenerate individual clips.</div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -889,6 +1007,298 @@
       const img = document.getElementById("liveScreenshot");
       img.src = `/api/latest-screenshot?t=${Date.now()}`;
     }, 5000);
+
+    // =========================================================================
+    // DUBBING STUDIO FRONTEND CONTROLLER
+    // =========================================================================
+    let currentStudioProject = null;
+    let studioRosters = {};
+
+    function switchWorkspaceTab(tab) {
+      const acc = document.getElementById("accountWorkspace");
+      const stu = document.getElementById("studioWorkspace");
+      const accBtn = document.getElementById("tabAccountBtn");
+      const stuBtn = document.getElementById("tabStudioBtn");
+      if (tab === "studio") {
+        acc.classList.add("hidden");
+        stu.classList.remove("hidden");
+        stuBtn.className = "px-3 py-1 rounded-md bg-purple-600 text-white font-semibold transition";
+        accBtn.className = "px-3 py-1 rounded-md text-slate-300 hover:text-white transition";
+        loadStudioProjects();
+      } else {
+        stu.classList.add("hidden");
+        acc.classList.remove("hidden");
+        accBtn.className = "px-3 py-1 rounded-md bg-blue-600 text-white font-semibold transition";
+        stuBtn.className = "px-3 py-1 rounded-md text-slate-300 hover:text-white transition";
+      }
+    }
+
+    async function startStudioJob() {
+      const url = document.getElementById("studioUrlInput").value.trim();
+      const lang = document.getElementById("studioLangInput").value.trim() || "Hindi";
+      const engine = document.getElementById("studioEngineSelect").value;
+      const speakersVal = document.getElementById("studioSpeakersInput").value;
+      const movie = document.getElementById("studioMovieToggle").checked;
+      if (!url) return alert("Enter a Douyin URL or local MP4 path.");
+      const statusEl = document.getElementById("studioStatusMsg");
+      statusEl.innerText = "Launching Studio pipeline... (view live logs in Account Studio terminal)";
+      const res = await fetch("/api/studio/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url, lang, engine, movie,
+          speakers: speakersVal ? parseInt(speakersVal, 10) : null,
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.innerText = `Error: ${data.detail || "Failed to start"}`;
+      } else {
+        statusEl.innerText = `${data.message}. Click Refresh once finished.`;
+      }
+    }
+
+    async function loadStudioProjects(selectId = null) {
+      const sel = document.getElementById("studioProjectSelect");
+      const res = await fetch("/api/studio/projects");
+      const data = await res.json();
+      const projs = data.projects || [];
+      sel.innerHTML = '<option value="">Select a studio project...</option>' +
+        projs.map(p => `<option value="${p.project_id}">${p.title} (${p.target_lang} • ${p.speakers_count} spk • ${p.clips_count} clips)</option>`).join("");
+      if (selectId) {
+        sel.value = selectId;
+        await loadStudioProject(selectId);
+      } else if (projs.length > 0 && !currentStudioProject) {
+        sel.value = projs[0].project_id;
+        await loadStudioProject(projs[0].project_id);
+      }
+    }
+
+    async function loadStudioProject(projectId) {
+      if (!projectId) return;
+      const res = await fetch(`/api/studio/project/${encodeURIComponent(projectId)}`);
+      if (!res.ok) return;
+      const payload = await res.json();
+      currentStudioProject = payload.project;
+      studioRosters = payload.rosters || {};
+      renderStudioProject();
+    }
+
+    function mediaUrl(filePath) {
+      return `/api/studio/media?path=${encodeURIComponent(filePath)}`;
+    }
+
+    function loadStudioMediaTrack(field) {
+      if (!currentStudioProject) return;
+      const p = currentStudioProject[field];
+      if (!p) return alert(`No ${field} available yet.`);
+      const vid = document.getElementById("studioVideoPlayer");
+      vid.src = mediaUrl(p);
+      vid.load();
+    }
+
+    function previewStudioFinalVideo() {
+      loadStudioMediaTrack("final_video");
+    }
+
+    function playStemAudio(stemKey) {
+      if (!currentStudioProject || !currentStudioProject.stems) return;
+      const p = currentStudioProject.stems[stemKey];
+      if (!p) return alert(`Stem '${stemKey}' not found.`);
+      const au = document.getElementById("studioStemPlayer");
+      au.src = mediaUrl(p);
+      au.play();
+    }
+
+    function seekVideoTo(sec) {
+      const vid = document.getElementById("studioVideoPlayer");
+      if (vid.src) {
+        vid.currentTime = sec;
+        vid.play();
+      }
+    }
+
+    function renderStudioProject() {
+      const p = currentStudioProject;
+      if (!p) return;
+      document.getElementById("studioProjectTitle").innerText = p.title || p.project_id;
+      document.getElementById("studioProjectMeta").innerText = `${p.target_lang} • ${p.engine}`;
+      if (p.final_video) {
+        document.getElementById("studioVideoPlayer").src = mediaUrl(p.final_video);
+      } else if (p.source_video) {
+        document.getElementById("studioVideoPlayer").src = mediaUrl(p.source_video);
+      }
+
+      // Render Speaker Cards
+      const spkDiv = document.getElementById("studioSpeakersList");
+      const eng = (p.engine || "elevenlabs").toLowerCase();
+      const roster = studioRosters[eng] || studioRosters["elevenlabs"] || { male: ["roger"], female: ["sarah"] };
+      const speakers = p.speakers || {};
+      spkDiv.innerHTML = Object.keys(speakers).sort().map(sid => {
+        const s = speakers[sid];
+        const g = s.gender || "male";
+        const voices = roster[g] || roster.male || [];
+        const voiceOpts = voices.map(v => `<option value="${v}" ${v === s.voice ? "selected" : ""}>${v}</option>`).join("");
+        return `
+          <div class="p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-slate-200">${sid}</span>
+              <span class="text-[10px] text-slate-400">F0: ${s.median_f0_hz || "?"}Hz • ${s.turn_count || 0} turns</span>
+            </div>
+            <div class="grid grid-cols-3 gap-1.5">
+              <select id="spk_gender_${sid}" onchange="saveSpeaker('${sid}', true)" class="glass-input p-1 rounded text-[11px] text-slate-200">
+                <option value="male" ${g === "male" ? "selected" : ""}>Male</option>
+                <option value="female" ${g === "female" ? "selected" : ""}>Female</option>
+              </select>
+              <select id="spk_voice_${sid}" onchange="saveSpeaker('${sid}', false)" class="glass-input p-1 rounded text-[11px] text-slate-200">
+                ${voiceOpts}
+              </select>
+              <input id="spk_speed_${sid}" type="number" step="0.05" min="0.7" max="1.5" value="${s.speed || 1.0}" onchange="saveSpeaker('${sid}', false)" class="glass-input p-1 rounded text-[11px] text-slate-200">
+            </div>
+          </div>`;
+      }).join("");
+
+      // Render Clips
+      const clips = p.clips || [];
+      document.getElementById("studioClipsSummary").innerText = `${clips.length} clips`;
+      const spkIds = Object.keys(speakers).sort();
+      const clipsDiv = document.getElementById("studioClipsContainer");
+      clipsDiv.innerHTML = clips.map((c, idx) => {
+        const spkOpts = spkIds.map(sid => `<option value="${sid}" ${sid === c.speaker_id ? "selected" : ""}>${sid} (${speakers[sid].gender})</option>`).join("");
+        const warnBadge = c.duration_warning
+          ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px]">Long (${c.raw_duration}s)</span>`
+          : `<span class="text-[10px] text-slate-500">${c.raw_duration || 0}s • ${c.fit_speed || 1.0}x</span>`;
+        const audioTag = c.clip_wav
+          ? `<audio controls preload="none" src="${mediaUrl(c.clip_wav)}" class="h-7 w-44"></audio>`
+          : "";
+        return `
+          <div class="p-3 rounded-lg bg-slate-900/80 border border-slate-800 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center space-x-2">
+                <span class="text-[11px] font-mono text-purple-300 font-bold">#${c.id}</span>
+                <button onclick="seekVideoTo(${c.start})" class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-blue-300 hover:bg-slate-700">${c.start.toFixed(2)}s → ${c.end.toFixed(2)}s</button>
+                <select id="clip_spk_${c.id}" onchange="saveClip(${c.id}, false)" class="glass-input px-1.5 py-0.5 rounded text-[11px] text-slate-200">${spkOpts}</select>
+                ${warnBadge}
+              </div>
+              <div class="flex items-center space-x-1.5">
+                ${audioTag}
+                <button onclick="regenClip(${c.id})" class="px-2.5 py-1 rounded bg-purple-600/25 hover:bg-purple-600/40 text-purple-200 border border-purple-500/30 text-[11px]">
+                  <i class="fa-solid fa-rotate mr-1"></i>Regen
+                </button>
+                <button onclick="splitClip(${c.id})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]" title="Split clip">Split</button>
+                ${idx + 1 < clips.length ? `<button onclick="mergeClip(${c.id})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]" title="Merge with next">Merge</button>` : ""}
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div class="text-[11px] text-slate-400 bg-black/30 p-2 rounded border border-slate-800/70">${c.source_text || ""}</div>
+              <textarea id="clip_txt_${c.id}" rows="2" onchange="saveClip(${c.id}, false)" class="glass-input text-xs text-slate-100 p-2 rounded resize-none">${c.target_text || ""}</textarea>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    async function saveSpeaker(speakerId, genderChanged) {
+      if (!currentStudioProject) return;
+      const body = {
+        gender: document.getElementById(`spk_gender_${speakerId}`).value,
+        speed: parseFloat(document.getElementById(`spk_speed_${speakerId}`).value || "1.0"),
+      };
+      if (!genderChanged) {
+        body.voice = document.getElementById(`spk_voice_${speakerId}`).value;
+      }
+      const res = await fetch(`/api/studio/project/${encodeURIComponent(currentStudioProject.project_id)}/speaker/${encodeURIComponent(speakerId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (data.project) {
+        currentStudioProject = data.project;
+        renderStudioProject();
+      }
+    }
+
+    async function saveClip(clipId, regenerate) {
+      if (!currentStudioProject) return;
+      const res = await fetch(`/api/studio/project/${encodeURIComponent(currentStudioProject.project_id)}/clip/${clipId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_text: document.getElementById(`clip_txt_${clipId}`).value,
+          speaker_id: document.getElementById(`clip_spk_${clipId}`).value,
+          regenerate: !!regenerate,
+        })
+      });
+      const data = await res.json();
+      if (data.project) {
+        currentStudioProject = data.project;
+        renderStudioProject();
+      }
+    }
+
+    async function regenClip(clipId) {
+      if (!currentStudioProject) return;
+      document.getElementById("studioStatusMsg").innerText = `Regenerating clip #${clipId}...`;
+      await saveClip(clipId, true);
+      document.getElementById("studioStatusMsg").innerText = `Clip #${clipId} regenerated.`;
+    }
+
+    async function splitClip(clipId) {
+      if (!currentStudioProject) return;
+      const res = await fetch(`/api/studio/project/${encodeURIComponent(currentStudioProject.project_id)}/clip/${clipId}/split`, { method: "POST" });
+      const data = await res.json();
+      if (data.project) {
+        currentStudioProject = data.project;
+        renderStudioProject();
+      }
+    }
+
+    async function mergeClip(clipId) {
+      if (!currentStudioProject) return;
+      const res = await fetch(`/api/studio/project/${encodeURIComponent(currentStudioProject.project_id)}/clip/${clipId}/merge`, { method: "POST" });
+      const data = await res.json();
+      if (data.project) {
+        currentStudioProject = data.project;
+        renderStudioProject();
+      }
+    }
+
+    async function exportStudioProject() {
+      if (!currentStudioProject) return;
+      const btn = document.getElementById("studioExportBtn");
+      const statusEl = document.getElementById("studioStatusMsg");
+      btn.disabled = true;
+      statusEl.innerText = "Exporting final dubbed video (-14 LUFS)...";
+      try {
+        const res = await fetch(`/api/studio/project/${encodeURIComponent(currentStudioProject.project_id)}/export`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ burn_subtitles: true })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          currentStudioProject = data.project;
+          renderStudioProject();
+          statusEl.innerText = `Exported: ${data.final_video}`;
+        } else {
+          statusEl.innerText = `Export error: ${data.detail || "Unknown"}`;
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // Auto-open Dubbing Studio tab when ?tab=studio is provided
+    (function initStudioTabFromUrl() {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("tab") === "studio") {
+        switchWorkspaceTab("studio");
+        const pid = params.get("project");
+        if (pid) {
+          loadStudioProjects(pid);
+        }
+      }
+    })();
   </script>
 </body>
 </html>

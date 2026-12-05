@@ -127,34 +127,135 @@ def _compute_music_active_mask(mus_1d: torch.Tensor, sample_rate: int = 44100, w
     return gate
 
 
+def _find_stems_vulkan(model_name: str = "htdemucs") -> Optional[Tuple[Path, Path]]:
+    """Return (stems_split_exe, gguf_model_path) if local stems.cpp Vulkan runtime & GGUF exist."""
+    root = Path(__file__).resolve().parent.parent
+    stems_dir = root / "tools" / "stems_vulkan"
+    exe = stems_dir / "stems-split.exe"
+    models_dir = stems_dir / "models"
+    if not exe.exists() or not models_dir.exists():
+        return None
+    m_low = (model_name or "htdemucs").lower()
+    if m_low == "htdemucs_ft":
+        cands = sorted(models_dir.glob("htdemucs_ft*.gguf"))
+    elif m_low == "htdemucs_6s":
+        cands = sorted(models_dir.glob("htdemucs_6s*.gguf"))
+    else:
+        cands = sorted(
+            p for p in models_dir.glob("htdemucs*.gguf")
+            if "_ft" not in p.name.lower() and "_6s" not in p.name.lower()
+        )
+    if not cands:
+        return None
+    # Prefer F16 over F32 for faster Vulkan execution on 4GB GPUs
+    cands.sort(key=lambda p: ("f16" not in p.name.lower(), p.name.lower()))
+    return exe, cands[0]
+
+
 def _run_demucs_htdemucs(
     mono_wav: Path,
     demucs_out_dir: Path,
     prefer_device: str,
+    model_name: str = "htdemucs_ft",
 ) -> Dict[str, np.ndarray]:
-    """Run Meta Demucs htdemucs on mono_wav and return 1D mono stems (drums, bass, other, vocals)."""
-    demucs_device = "cuda" if (torch.cuda.is_available() and prefer_device == "cuda") else "cpu"
+    """
+    Run Meta Demucs (htdemucs_ft / htdemucs / htdemucs_6s) on mono_wav:
+      1. Fast path: stems.cpp native Vulkan GPU (`tools/stems_vulkan/stems-split.exe`) when GGUF exists.
+      2. Fallback: PyTorch Demucs CLI with VoiceStudio lean retry ladder (`--segment 4 --overlap 0.1`).
+    """
     demucs_out_dir.mkdir(parents=True, exist_ok=True)
-    cmd_demucs = [
-        sys.executable, "-m", "demucs.separate",
-        "-n", "htdemucs",
-        "-d", demucs_device,
-        "-o", str(demucs_out_dir),
-        str(mono_wav),
-    ]
-    try:
-        res = subprocess.run(cmd_demucs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if res.returncode != 0 and demucs_device == "cuda":
-            cmd_demucs[cmd_demucs.index("-d") + 1] = "cpu"
-            res = subprocess.run(cmd_demucs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"Demucs separation failed: {res.stderr[-400:]}")
+    vulkan_cfg = _find_stems_vulkan(model_name)
+    if vulkan_cfg is not None:
+        stems_exe, gguf_path = vulkan_cfg
+        vk_out = demucs_out_dir / "vulkan_out"
+        vk_out.mkdir(parents=True, exist_ok=True)
+        try:
+            print(f"  [StemSeparator] Using stems.cpp Vulkan GPU ({gguf_path.name})...")
+            cmd_vk = [
+                str(stems_exe),
+                "--model", str(gguf_path),
+                "--input", str(mono_wav),
+                "--out", str(vk_out),
+                "--device", "gpu",
+            ]
+            res_vk = subprocess.run(cmd_vk, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=900)
+            if res_vk.returncode == 0:
+                stems: Dict[str, np.ndarray] = {}
+                for stem_name in ("drums", "bass", "other", "vocals"):
+                    stem_file = vk_out / f"{stem_name}.wav"
+                    if stem_file.exists():
+                        data, _sr = sf.read(str(stem_file), dtype="float32", always_2d=True)
+                        stems[stem_name] = data.mean(axis=1).astype(np.float32)
+                if model_name == "htdemucs_6s":
+                    for extra in ("guitar", "piano"):
+                        extra_file = vk_out / f"{extra}.wav"
+                        if extra_file.exists():
+                            extra_data, _ = sf.read(str(extra_file), dtype="float32", always_2d=True)
+                            extra_1d = extra_data.mean(axis=1).astype(np.float32)
+                            if "other" in stems and stems["other"].size == extra_1d.size:
+                                stems["other"] = stems["other"] + extra_1d
+                if len(stems) >= 4:
+                    shutil.rmtree(demucs_out_dir, ignore_errors=True)
+                    return stems
+            print(f"  [StemSeparator] stems.cpp Vulkan notice ({res_vk.stderr[-200:]}); falling back to PyTorch Demucs...")
+        except Exception as vk_err:
+            print(f"  [StemSeparator] stems.cpp Vulkan fallback ({vk_err}); using PyTorch Demucs...")
 
-        stem_dir_found = demucs_out_dir / "htdemucs" / mono_wav.stem
+    demucs_device = "cuda" if (torch.cuda.is_available() and prefer_device == "cuda") else "cpu"
+    cpu_jobs = str(min(6, max(1, (os.cpu_count() or 4))))
+
+    attempts: List[Tuple[str, str, List[str]]] = [
+        (model_name, demucs_device, ["-j", cpu_jobs] if demucs_device == "cpu" else []),
+        (model_name, demucs_device, ["--segment", "4", "--overlap", "0.1"] + (["-j", cpu_jobs] if demucs_device == "cpu" else [])),
+    ]
+    if demucs_device == "cuda":
+        attempts.append((model_name, "cpu", ["--segment", "4", "--overlap", "0.1", "-j", cpu_jobs]))
+    if model_name != "htdemucs":
+        attempts.append(("htdemucs", "cpu", ["--segment", "4", "--overlap", "0.1", "-j", cpu_jobs]))
+
+    used_model = model_name
+    last_err = ""
+    try:
+        succeeded = False
+        for idx, (cand_model, cand_dev, extra_flags) in enumerate(attempts, 1):
+            cmd_demucs = [
+                sys.executable, "-m", "demucs.separate",
+                "-n", cand_model,
+                "-d", cand_dev,
+                *extra_flags,
+                "-o", str(demucs_out_dir),
+                str(mono_wav),
+            ]
+            try:
+                res = subprocess.run(cmd_demucs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1800)
+                if res.returncode == 0:
+                    used_model = cand_model
+                    succeeded = True
+                    break
+                last_err = res.stderr[-400:]
+            except subprocess.TimeoutExpired:
+                last_err = f"Timed out after 1800s on attempt {idx} ({cand_model} {' '.join(extra_flags)})"
+            if idx < len(attempts):
+                print(f"  [Demucs Retry {idx}/{len(attempts)-1}] Retrying with lean flags ({attempts[idx][0]} on {attempts[idx][1]} {' '.join(attempts[idx][2])})...")
+
+        if not succeeded:
+            raise RuntimeError(f"Demucs separation failed after retry ladder: {last_err}")
+
+        stem_dir_found = demucs_out_dir / used_model / mono_wav.stem
         stems: Dict[str, np.ndarray] = {}
         for stem_name in ("drums", "bass", "other", "vocals"):
-            data, _sr = sf.read(str(stem_dir_found / f"{stem_name}.wav"), dtype="float32", always_2d=True)
-            stems[stem_name] = data.mean(axis=1).astype(np.float32)
+            stem_file = stem_dir_found / f"{stem_name}.wav"
+            if stem_file.exists():
+                data, _sr = sf.read(str(stem_file), dtype="float32", always_2d=True)
+                stems[stem_name] = data.mean(axis=1).astype(np.float32)
+        if used_model == "htdemucs_6s":
+            for extra in ("guitar", "piano"):
+                extra_file = stem_dir_found / f"{extra}.wav"
+                if extra_file.exists():
+                    extra_data, _ = sf.read(str(extra_file), dtype="float32", always_2d=True)
+                    extra_1d = extra_data.mean(axis=1).astype(np.float32)
+                    if "other" in stems and stems["other"].size == extra_1d.size:
+                        stems["other"] = stems["other"] + extra_1d
         return stems
     finally:
         shutil.rmtree(demucs_out_dir, ignore_errors=True)
@@ -162,7 +263,7 @@ def _run_demucs_htdemucs(
 
 class AudioStemSeparator:
     """
-    High-performance audio stem separator powered by Meta HTDemucs v4.
+    High-performance audio stem separator powered by Meta HTDemucs v4 (including htdemucs_ft).
     Extracts isolated Foley/SFX, background music, and speech.
     """
 
@@ -170,12 +271,24 @@ class AudioStemSeparator:
         self.model_name = model
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
+    @staticmethod
+    def _normalize_demucs_model(model: str) -> str:
+        m = (model or "htdemucs").strip().lower()
+        if m in ("demucs", "htdemucs"):
+            return "htdemucs"
+        if m in ("htdemucs_ft", "htdemucs-ft", "htdemucs_max", "demucs_max", "maximum", "max"):
+            return "htdemucs_ft"
+        if m in ("htdemucs_6s", "htdemucs-6s"):
+            return "htdemucs_6s"
+        return m
+
     def separate_audio(
         self,
         video_or_audio_path: Union[str, Path],
         output_dir: Optional[Union[str, Path]] = None,
         clean_name: Optional[str] = None,
-        force: bool = False
+        force: bool = False,
+        model_name: Optional[str] = None,
     ) -> Dict[str, Path]:
         """
         Extracts 'sfx.wav', 'music.wav', 'speech.wav', and 'no_vocals.wav'
@@ -184,6 +297,9 @@ class AudioStemSeparator:
         in_path = Path(video_or_audio_path).resolve()
         if not in_path.exists():
             raise FileNotFoundError(f"Input file not found: {in_path}")
+
+        active_model = self._normalize_demucs_model(model_name or self.model_name)
+        is_demucs_model = active_model in ("htdemucs", "htdemucs_ft", "htdemucs_6s")
 
         base_out = Path(output_dir) if output_dir else in_path.parent
         folder_stem = clean_name if clean_name else in_path.stem
@@ -196,15 +312,17 @@ class AudioStemSeparator:
         no_vocals_file = stem_folder / "no_vocals.wav"
         meta_file = stem_folder / "stems_meta.json"
 
-        # Check existing cache (require v2 bleed-suppression metadata so stale stems auto-rebuild)
+        # Check existing cache (require v2 bleed-suppression metadata + matching model when explicitly Demucs)
         if not force and sfx_file.exists() and sfx_file.stat().st_size > 10000 and meta_file.exists():
             try:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                model_matches = (not is_demucs_model) or (meta.get("demucs_model") == active_model)
                 if (
                     int(meta.get("schema_version", 0)) >= _STEM_CACHE_VERSION
                     and meta.get("bleed_suppression") == _STEM_BLEED_MODE_V2
+                    and model_matches
                 ):
-                    print(f"[StemSeparator] Found cached v2 bleed-scrubbed stems in: {stem_folder.name}")
+                    print(f"[StemSeparator] Found cached v2 bleed-scrubbed stems ({meta.get('demucs_model', 'dbs')}) in: {stem_folder.name}")
                     return {
                         "sfx": sfx_file,
                         "music": music_file,
@@ -214,11 +332,11 @@ class AudioStemSeparator:
                     }
             except (json.JSONDecodeError, OSError, ValueError):
                 pass
-            print(f"[StemSeparator] Stale stem cache in {stem_folder.name}; re-separating with Fix 2B...")
+            print(f"[StemSeparator] Stale or different-model stem cache in {stem_folder.name}; re-separating with {active_model}...")
         elif not force and sfx_file.exists() and sfx_file.stat().st_size > 10000:
-            print(f"[StemSeparator] Pre-v2 un-scrubbed cache in {stem_folder.name}; re-separating with Fix 2B...")
+            print(f"[StemSeparator] Pre-v2 un-scrubbed cache in {stem_folder.name}; re-separating with {active_model}...")
 
-        model_display = "Meta HTDemucs v4" if self.model_name.lower() in ("htdemucs", "demucs") else self.model_name
+        model_display = f"Meta HTDemucs v4 ({active_model})" if is_demucs_model else active_model
         print(f"\n==========================================")
         print(f"[StemSeparator] Engaging {model_display} Cinematic Separation")
         print(f"Source: {in_path.name}")
@@ -261,12 +379,12 @@ class AudioStemSeparator:
 
         separated = False
 
-        if self.model_name.lower() in ("htdemucs", "demucs"):
-            print(f"  [2/3] Separating Foley SFX, Music & Speech via Meta Demucs (htdemucs v4)...")
+        if is_demucs_model:
+            print(f"  [2/3] Separating Foley SFX, Music & Speech via Meta Demucs ({active_model})...")
             t_start = time.perf_counter()
-            demucs_stems = _run_demucs_htdemucs(mono_wav, base_out / "_demucs_out", self.device)
+            demucs_stems = _run_demucs_htdemucs(mono_wav, base_out / "_demucs_out", self.device, model_name=active_model)
             inference_time = time.perf_counter() - t_start
-            print(f"  [Separation Complete] Finished in {inference_time:.1f}s via Meta Demucs.")
+            print(f"  [Separation Complete] Finished in {inference_time:.1f}s via Meta Demucs ({active_model}).")
 
             target_len = audio_np.shape[0]
             drums_np = _align_audio_length(demucs_stems["drums"], target_len)
@@ -305,7 +423,8 @@ class AudioStemSeparator:
                         "schema_version": _STEM_CACHE_VERSION,
                         "bleed_suppression": "htdemucs_method1_hybrid_v4",
                         "sample_rate": sample_rate,
-                        "model": "htdemucs_v4_method1",
+                        "model": f"{active_model}_v4_method1",
+                        "demucs_model": active_model,
                         "sfx_rms_db": round(_rms_db(sfx_mix), 2),
                     },
                     indent=2,

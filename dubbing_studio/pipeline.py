@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .env_loader import configure_runtime_environment
 from .downloader import DownloaderAPI
-from .transcriber import Transcriber
+from .transcriber import FunASRTranscriber, Transcriber
 from .translator import SRTDubTranslator, DEFAULT_TARGET_LANGUAGE
 from .tts_engine import KokoroTTS
 from .tts import SarvamTTS, generate_sarvam_tts
@@ -345,6 +345,7 @@ class DubbingPipeline:
         debug: bool = False,
         registry_db: Optional[Union[str, Path]] = None,
         enable_registry: bool = True,
+        use_whisper: bool = False,
     ):
         self.output_dir = Path(output_dir) if output_dir else Path.cwd() / "output"
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -354,7 +355,8 @@ class DubbingPipeline:
         self._setup_output_dirs(self.output_dir)
 
         self.downloader = DownloaderAPI()
-        self.transcriber = Transcriber(model_size=model_size)
+        self.use_whisper = bool(use_whisper)
+        self.transcriber = Transcriber(model_size=model_size) if self.use_whisper else FunASRTranscriber()
         self.translator = SRTDubTranslator(model=gemini_model)
         self.separator = AudioStemSeparator()
         self.tts_engine = (tts_engine or "elevenlabs").lower()
@@ -944,6 +946,8 @@ class DubbingPipeline:
         delete_input: bool = False,
         thumbnail: bool = False,
         capture_movie_details: bool = False,
+        num_speakers: Optional[int] = None,
+        demucs_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Execute full end-to-end pipeline:
@@ -1074,7 +1078,14 @@ class DubbingPipeline:
         ratio_norm = normalize_aspect_ratio(ratio)
         ratio_suffix = "_square" if ratio_norm == "square" else ""
         normalized_mode = "block_aligned" if fit_short else (dub_mode or "block_aligned").lower()
-        mode_suffix = "_paragraph" if normalized_mode in ("paragraph", "single_narrator", "narrator", "continuous") else ""
+        is_studio_mode = normalized_mode in ("studio", "dubbing_studio", "elevenlabs_studio")
+        if is_studio_mode:
+            normalized_mode = "studio"
+        mode_suffix = (
+            "_studio"
+            if is_studio_mode
+            else ("_paragraph" if normalized_mode in ("paragraph", "single_narrator", "narrator", "continuous") else "")
+        )
 
         meta_json_file = self.metadata_dir / f"{clean_slug}_{lang_tag}{style_suffix}{short_suffix}{loop_suffix}{mode_suffix}{mirror_suffix}{smartcrop_suffix}{movie_suffix}{ratio_suffix}_metadata.json"
         wm_marker_file = self.metadata_dir / f"{clean_slug}_{lang_tag}{style_suffix}{short_suffix}{loop_suffix}{mode_suffix}{mirror_suffix}{smartcrop_suffix}{movie_suffix}{ratio_suffix}_wm.txt"
@@ -1161,8 +1172,11 @@ class DubbingPipeline:
         # without ever exceeding 4 GB VRAM.
         # -------------------------------------------------------------
         normalized_mode = "block_aligned" if fit_short else (dub_mode or "block_aligned").lower()
+        if normalized_mode in ("studio", "dubbing_studio", "elevenlabs_studio"):
+            normalized_mode = "studio"
+        is_studio_mode = (normalized_mode == "studio")
         use_single_pass_movie_crop = bool(
-            movie and normalized_mode in ("block_aligned", "block", "blocks", "aligned")
+            movie and normalized_mode in ("block_aligned", "block", "blocks", "aligned", "studio")
         )
         movie_crop_spec_path: Optional[Path] = (
             self.clean_dir / f"{clean_slug}_moviecrop{ratio_suffix}_spec.json"
@@ -1265,7 +1279,32 @@ class DubbingPipeline:
                 clean_video_target = None
 
         # -------------------------------------------------------------
-        # Step 2: Transcribe Video Audio via Faster-Whisper GPU
+        # Step 2 (Studio Mode Vocal-First): Separate Stems BEFORE ASR
+        # -------------------------------------------------------------
+        sfx_track = None
+        speech_track = None
+        stems: Dict[str, Path] = {}
+        active_demucs_model = demucs_model or ("htdemucs_ft" if is_studio_mode else None)
+        if is_studio_mode:
+            t_stem = time.time()
+            try:
+                stems = self.separator.separate_audio(
+                    video_path,
+                    output_dir=self.stems_dir,
+                    clean_name=clean_slug,
+                    force=force,
+                    model_name=active_demucs_model,
+                )
+                sfx_track = stems.get("sfx")
+                speech_track = stems.get("speech")
+                sep_label = f"Meta HTDemucs ({active_demucs_model or self.separator.model_name})"
+                timings[f"1. Stem Separation ({sep_label})"] = (time.time() - t_stem, f"Local ({sep_label})")
+            except Exception as e:
+                print(f"[Pipeline] Warning: Studio stem separation failed ({e}). Falling back to mixed audio for ASR.")
+                timings["1. Stem Separation"] = (time.time() - t_stem, "Failed/Skipped")
+
+        # -------------------------------------------------------------
+        # Step 2b: Transcribe Video (or Isolated Vocals in Studio Mode) via Whisper Large
         # -------------------------------------------------------------
         raw_srt = self.subtitles_dir / f"{clean_slug}_raw.srt"
         legacy_raw_srt = self.output_dir / f"{base_stem}.srt"
@@ -1273,9 +1312,18 @@ class DubbingPipeline:
             import shutil
             shutil.copy2(str(legacy_raw_srt), str(raw_srt))
 
+        asr_source = speech_track if (is_studio_mode and speech_track and Path(speech_track).exists()) else video_path
         t_trans = time.time()
-        self.transcriber.transcribe(video_path, output_srt=raw_srt, force=force)
-        timings["1. Audio Transcription"] = (time.time() - t_trans, "Local GPU (Faster-Whisper)")
+        self.transcriber.transcribe(asr_source, output_srt=raw_srt, force=force)
+        asr_backend_label = (
+            "Whisper Vulkan / Faster-Whisper (-whisper)"
+            if self.use_whisper
+            else "FunASR Paraformer-zh + FireRedASR + SenseVoice"
+        )
+        timings["2. Vocal-First Transcription" if is_studio_mode else "1. Audio Transcription"] = (
+            time.time() - t_trans,
+            f"{asr_backend_label} (Isolated Vocals)" if is_studio_mode and asr_source == speech_track else asr_backend_label,
+        )
 
         # -------------------------------------------------------------
         # Step 2.5: Background Video Cleaner (needs raw_srt, non-movie mode)
@@ -1350,29 +1398,64 @@ class DubbingPipeline:
         # -------------------------------------------------------------
         # Track 1: Stem Separation -> Narrator/Dialogue Detection -> Translation -> Metadata
         # -------------------------------------------------------------
-        sfx_track = None
-        speech_track = None
-        t_stem = time.time()
-        if preserve_bgm:
+        if not is_studio_mode and preserve_bgm:
+            t_stem = time.time()
             try:
                 stems = self.separator.separate_audio(
                     video_path,
                     output_dir=self.stems_dir,
                     clean_name=clean_slug,
-                    force=force
+                    force=force,
+                    model_name=active_demucs_model,
                 )
                 sfx_track = stems.get("sfx")
                 speech_track = stems.get("speech")
                 if sfx_track:
                     print(f"[Pipeline Audio Sync] Isolated Foley SFX track selected: {sfx_track.name}")
-                timings["3. Stem Separation (Meta HTDemucs v4)"] = (time.time() - t_stem, "Local GPU (Meta HTDemucs v4)")
+                sep_label = f"Meta HTDemucs ({active_demucs_model or self.separator.model_name})"
+                timings[f"3. Stem Separation ({sep_label})"] = (time.time() - t_stem, f"Local ({sep_label})")
             except Exception as e:
                 print(f"[Pipeline] Warning: Stem separation failed ({e}). Proceeding with clean voiceover.")
-                timings["3. Stem Separation (Meta HTDemucs v4)"] = (time.time() - t_stem, "Failed/Skipped")
+                timings["3. Stem Separation"] = (time.time() - t_stem, "Failed/Skipped")
 
-        # Step 2.5: Detect Narrator vs In-Scene Character Dialogue
+        # Step 2.5: Multi-Speaker Diarization (Studio Mode) OR Narrator vs Dialogue Detection
         translation_source_srt = raw_srt
-        if speech_track and Path(speech_track).exists():
+        studio_tagged_blocks: List[Dict[str, Any]] = []
+        studio_speaker_profiles: Dict[str, Dict[str, Any]] = {}
+        if is_studio_mode:
+            t_diar = time.time()
+            from .diarizer import diarize_and_profile_speakers
+            from .tts_engine import load_srt_blocks
+            raw_blocks = load_srt_blocks(raw_srt)
+            diar_source = speech_track if (speech_track and Path(speech_track).exists()) else video_path
+            diar_cache = self.subtitles_dir / f"{clean_slug}_studio_diarization.json"
+            words_json_path = raw_srt.with_name(f"{raw_srt.stem}_words.json")
+            studio_tagged_blocks, studio_speaker_profiles = diarize_and_profile_speakers(
+                speech_wav=Path(diar_source),
+                blocks=raw_blocks,
+                engine=self.tts_engine,
+                num_speakers=num_speakers,
+                cache_json=diar_cache,
+                force=force,
+                words_json=words_json_path if words_json_path.exists() else None,
+            )
+            if words_json_path.exists():
+                try:
+                    wj_meta = json.loads(words_json_path.read_text(encoding="utf-8")).get("segment_meta") or []
+                    for idx_b, blk in enumerate(studio_tagged_blocks):
+                        if idx_b < len(wj_meta):
+                            m_item = wj_meta[idx_b]
+                            if m_item.get("direction"):
+                                blk["direction"] = m_item["direction"]
+                            if m_item.get("omnivoice_tags"):
+                                blk["omnivoice_tags"] = m_item["omnivoice_tags"]
+                except Exception:
+                    pass
+            timings["2b. Speaker Diarization & Gender"] = (
+                time.time() - t_diar,
+                f"{len(studio_speaker_profiles)} speaker(s)",
+            )
+        elif speech_track and Path(speech_track).exists():
             try:
                 from .narrator_detector import detect_narrator_and_dialogue
                 narrator_raw_srt = self.subtitles_dir / f"{clean_slug}_narrator_raw.srt"
@@ -1398,7 +1481,7 @@ class DubbingPipeline:
             except Exception as det_err:
                 print(f"[Pipeline Speaker Detection] Warning: Detection skipped ({det_err}); using full raw SRT.")
 
-        # Step 3: Translate & Transcreate Narrator SRT via Gemini SDK
+        # Step 3: Translate & Transcreate SRT via Gemini SDK
         t_translat = time.time()
         effective_target_lang = (
             DEFAULT_TARGET_LANGUAGE if target_lang.strip().lower() in ("hindi", "hi", "hinglish") else target_lang
@@ -1407,13 +1490,35 @@ class DubbingPipeline:
         style_suffix = f"_{active_style}" if active_style != "viral" else ""
         short_suffix = "_short" if fit_short else ""
         loop_suffix = "_loop" if loop else ""
-        dubbed_srt = self.subtitles_dir / f"{clean_slug}_{lang_tag}{style_suffix}{short_suffix}{loop_suffix}.srt"
+        studio_suffix = "_studio" if is_studio_mode else ""
+        dubbed_srt = self.subtitles_dir / f"{clean_slug}_{lang_tag}{style_suffix}{short_suffix}{loop_suffix}{studio_suffix}.srt"
         legacy_dubbed_srt = self.output_dir / f"{base_stem}_{lang_tag}{style_suffix}{short_suffix}{loop_suffix}.srt"
-        if not force and not dubbed_srt.exists() and legacy_dubbed_srt.exists():
+        if not force and not is_studio_mode and not dubbed_srt.exists() and legacy_dubbed_srt.exists():
             import shutil
             shutil.copy2(str(legacy_dubbed_srt), str(dubbed_srt))
 
-        if not force and dubbed_srt.exists() and dubbed_srt.stat().st_size > 100:
+        studio_clips_enriched: List[Dict[str, Any]] = []
+        if is_studio_mode:
+            studio_clips_cache = self.subtitles_dir / f"{clean_slug}_{lang_tag}_studio_clips.json"
+            if not force and dubbed_srt.exists() and studio_clips_cache.exists():
+                translated_srt = dubbed_srt.read_text(encoding="utf-8")
+                studio_clips_enriched = json.loads(studio_clips_cache.read_text(encoding="utf-8"))
+                report = {"skipped": True}
+                timings["2. Studio Dialogue Translation"] = (time.time() - t_translat, "Cached (Local Disk)")
+            else:
+                translated_srt, studio_clips_enriched, report = self.translator.translate_studio_dialogue(
+                    speaker_blocks=studio_tagged_blocks,
+                    speaker_profiles=studio_speaker_profiles,
+                    target_language=effective_target_lang,
+                    batch_size=batch_size,
+                    temperature=min(0.35, temperature),
+                    tts_engine=self.tts_engine,
+                    anti_accent=anti_accent,
+                )
+                dubbed_srt.write_text(translated_srt, encoding="utf-8")
+                studio_clips_cache.write_text(json.dumps(studio_clips_enriched, ensure_ascii=False, indent=2), encoding="utf-8")
+                timings["2. Studio Dialogue Translation"] = (time.time() - t_translat, "Cloud API (Gemini - Studio)")
+        elif not force and dubbed_srt.exists() and dubbed_srt.stat().st_size > 100:
             print(f"[Pipeline] Existing dubbed SRT found ({active_style}{', short' if fit_short else ''}{', loop' if loop else ''}{', anti-accent' if anti_accent else ''}): {dubbed_srt.name}. Skipping translation.")
             translated_srt = dubbed_srt.read_text(encoding="utf-8")
             if anti_accent and not str(target_lang or "").strip().lower().startswith("en"):
@@ -1552,7 +1657,13 @@ class DubbingPipeline:
         smartcrop_suffix = "_smartcrop" if smart_crop else ""
         movie_suffix = "_movie" if movie else ""
         normalized_mode = "block_aligned" if fit_short else (dub_mode or "block_aligned").lower()
-        mode_suffix = "_paragraph" if normalized_mode in ("paragraph", "single_narrator", "narrator", "continuous") else ""
+        if normalized_mode in ("studio", "dubbing_studio", "elevenlabs_studio"):
+            normalized_mode = "studio"
+        mode_suffix = (
+            "_studio"
+            if normalized_mode == "studio"
+            else ("_paragraph" if normalized_mode in ("paragraph", "single_narrator", "narrator", "continuous") else "")
+        )
 
         if "chirp" in self.tts_engine.lower():
             tts_suffix = "_chirp"
@@ -1580,7 +1691,44 @@ class DubbingPipeline:
         t_dub = time.time()
         video_work_dir = None
 
-        if normalized_mode in ("block_aligned", "block", "blocks", "aligned"):
+        if normalized_mode == "studio":
+            print(f"\n[Pipeline Dub Mode] Engaging Dubbing Studio Engine ({len(studio_speaker_profiles)} speakers, {len(studio_clips_enriched)} clips)...")
+            from .studio_project import StudioProject
+            from .studio_renderer import render_studio_project
+
+            studio_dir = self.final_dir / "studio" / clean_slug
+            studio_proj = StudioProject.create_or_load(
+                project_dir=studio_dir,
+                project_id=clean_slug,
+                title=clean_slug,
+                source_video=Path(video_path),
+                clean_video=Path(video_for_dubbing),
+                stems=stems,
+                speakers=studio_speaker_profiles,
+                clips=studio_clips_enriched,
+                target_lang=target_lang,
+                engine=self.tts_engine,
+                ratio=ratio_norm,
+                movie=movie,
+                force=force,
+                translation_context=(report or {}).get("translation_context"),
+            )
+            final_video = render_studio_project(
+                project=studio_proj,
+                output_video_path=Path(final_video),
+                burn_subtitles=True,
+                mirror=mirror,
+                watermark=clean_watermark or None,
+                bgm_path=None if (disable_bgm or not movie) else bgm_free_track,
+                bgm_volume=effective_bgm_volume,
+                force_synth=force,
+                crop_spec_path=movie_crop_spec_path,
+            )
+            print(f"[Studio Project] Saved editable project: {studio_proj.project_file}")
+            print(f"[Studio UI] Open in Dashboard: http://127.0.0.1:8950/?tab=studio&project={clean_slug}")
+            timings["5. Studio Multi-Speaker Dub & Mux"] = (time.time() - t_dub, f"Dubbing Studio ({self.tts_engine})")
+
+        elif normalized_mode in ("block_aligned", "block", "blocks", "aligned"):
             mode_desc = f"{active_style.upper()}{', MIRRORED' if mirror else ''}{', SMART-CROP' if smart_crop else ''}{', MOVIE' if movie else ''}{', SQUARE 1:1' if ratio_norm == 'square' else ''}"
             effective_movie_tts_speed = (base_speed if base_speed != 1.0 else None)
             pause_desc = "original scene timing, zero video compaction" if movie else "Uniform tempo, max 200ms pauses, 0s tail silence"
@@ -1730,26 +1878,33 @@ class DubbingPipeline:
             print(f" Hashtags    : {' '.join(metadata.get('hashtags', [])[:6])}")
             print("-" * 55 + "\n")
         else:
-            fallback_lang_tag = "3D Animation In English" if str(target_lang or "").strip().lower().startswith("en") else "3D Animation In Hindi"
-            metadata = {
-                "title": f"{clean_slug} ({fallback_lang_tag}) #shorts",
-                "description": "",
-                "tags": [],
-                "hashtags": []
-            }
+            if movie:
+                metadata = {
+                    "title": clean_slug,
+                    "description": "",
+                    "tags": [],
+                    "hashtags": []
+                }
+            else:
+                fallback_lang_tag = "3D Animation In English" if str(target_lang or "").strip().lower().startswith("en") else "3D Animation In Hindi"
+                metadata = {
+                    "title": f"{clean_slug} ({fallback_lang_tag}) #shorts",
+                    "description": "",
+                    "tags": [],
+                    "hashtags": []
+                }
             timings["6. Social Metadata"] = (0.0, "Skipped")
 
-        # Rename final dubbed video to carry the Title in its filename
+        # Rename final dubbed video to carry the Title in its filename (strictly <= 49 chars per AGENTS.md)
         if metadata and metadata.get("title") and final_video.exists():
             clean_title_fn = sanitize_title_for_filename(metadata["title"])
             if clean_title_fn:
-                ratio_tag = " Square" if ratio_norm == "square" else ""
-                movie_tag = " Movie" if movie else ""
-                crop_tag = " Smart Crop" if smart_crop else ""
-                mirror_tag = " Mirrored" if mirror else ""
-                mode_tag = f" {normalized_mode.replace('_', ' ').title()}" if normalized_mode != "block_aligned" else ""
-                var_tag = f" [{active_style.title()}{mode_tag}{mirror_tag}{crop_tag}{movie_tag}{ratio_tag}]" if (active_style != "viral" or normalized_mode != "block_aligned" or mirror or smart_crop or movie or ratio_norm != "reel") else ""
-                titled_video = final_video.with_name(f"{clean_title_fn}{var_tag}.mp4")
+                # Strip bracketed/parenthetical clutter and hashtags per AGENTS.md
+                clean_title_fn = re.sub(r"\[.*?\]|\(.*?\)|#\w+", "", clean_title_fn).strip()
+                clean_title_fn = re.sub(r"\s+", " ", clean_title_fn).strip(" ._-&,:")
+                if len(clean_title_fn) > 45:
+                    clean_title_fn = clean_title_fn[:45].strip(" ._-&,:")
+                titled_video = final_video.with_name(f"{clean_title_fn}.mp4")
                 if final_video != titled_video:
                     if titled_video.exists():
                         try:
@@ -1759,7 +1914,10 @@ class DubbingPipeline:
                     try:
                         final_video.rename(titled_video)
                         final_video = titled_video
-                        print(f"[Pipeline Final Video] Renamed to Title filename: {final_video.name}")
+                        print(f"[Pipeline Final Video] Renamed to Title filename (<=49 chars): {final_video.name}")
+                        if is_studio_mode and "studio_proj" in locals():
+                            studio_proj.data["final_video"] = str(final_video.resolve())
+                            studio_proj.save()
                     except Exception as e:
                         print(f"[Pipeline] Warning: Could not rename final video to title ({e})")
 
@@ -1789,13 +1947,13 @@ class DubbingPipeline:
             except Exception:
                 pass
 
-        # Clean up per-video intermediate temp files (moviecrop, clean plates, stems, block_align slices)
+        # Clean up per-video intermediate temp files (preserve stems in Studio mode for Web UI re-exports)
         if not is_debug:
             self._cleanup_temp_files(
                 clean_slug=clean_slug,
                 clean_video_target=clean_video_target,
                 video_for_dubbing=video_for_dubbing,
-                sfx_track=sfx_track,
+                sfx_track=None if is_studio_mode else sfx_track,
                 video_work_dir=video_work_dir,
             )
 
@@ -1941,6 +2099,8 @@ class DubbingPipeline:
         delete_input: bool = False,
         thumbnail: bool = False,
         capture_movie_details: bool = False,
+        num_speakers: Optional[int] = None,
+        demucs_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Batch-process an entire folder of videos:
@@ -2142,6 +2302,8 @@ class DubbingPipeline:
                         allow_tts_fallback=allow_tts_fallback,
                         thumbnail=thumbnail,
                         capture_movie_details=capture_movie_details,
+                        num_speakers=num_speakers,
+                        demucs_model=demucs_model,
                     )
 
                     self._record_registry_render(
@@ -2354,6 +2516,8 @@ class DubbingPipeline:
         delete_input: bool = False,
         thumbnail: bool = False,
         capture_movie_details: bool = False,
+        num_speakers: Optional[int] = None,
+        demucs_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Download all videos from a Douyin user profile / channel URL into input/<channel_name>
@@ -2404,6 +2568,8 @@ class DubbingPipeline:
             move_to_drive=move_to_drive,
             delete_input=(delete_input or move_to_drive),
             capture_movie_details=capture_movie_details,
+            num_speakers=num_speakers,
+            demucs_model=demucs_model,
         )
 
     run_channel = run_profile
@@ -2439,6 +2605,8 @@ class DubbingPipeline:
         delete_input: bool = False,
         thumbnail: bool = False,
         capture_movie_details: bool = True,
+        num_speakers: Optional[int] = None,
+        demucs_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Download a list of Douyin/TikTok URLs into a single batch input folder
@@ -2528,6 +2696,8 @@ class DubbingPipeline:
             move_to_drive=move_to_drive,
             delete_input=(delete_input or move_to_drive),
             capture_movie_details=capture_movie_details,
+            num_speakers=num_speakers,
+            demucs_model=demucs_model,
         )
 
 
@@ -2568,7 +2738,11 @@ def main():
     parser.add_argument("--voice", type=str, default="", help="Voice narrator (Google: Ludo (default) / Enzo / Charon | ElevenLabs: brian (default) / adam | Sarvam: shubh)")
     parser.add_argument("--block-aligned", action="store_true", help="Dub using block-aligned engine (SRT blocks, uniform audio pacing, max 200ms silences, 0s tail silence, 3-stem mixing)")
     parser.add_argument("--paragraph", action="store_true", help="Dub using paragraph continuous narrative engine (Method 1 Infinite Loop, silence compressor, uniform tempo, 0s tail silence)")
-    parser.add_argument("--mode", type=str, choices=["block_aligned", "paragraph", "single_narrator", "slice", "flow", "auto"], default="block_aligned", help="Dubbing mode: 'block_aligned' (default: 1:1 visual lockstep, uniform pacing, 0s tail), 'paragraph' (continuous narrative), or 'slice'")
+    parser.add_argument("--mode", type=str, choices=["block_aligned", "paragraph", "single_narrator", "slice", "flow", "auto", "studio", "dubbing_studio"], default="studio", help="Dubbing mode (default: 'studio' — ElevenLabs Dubbing Studio clone; use -whisper for legacy Whisper mode)")
+    parser.add_argument("--dubbing-studio", "--studio", action="store_true", default=False, help="Shortcut for --mode studio (default)")
+    parser.add_argument("-whisper", "--whisper", action="store_true", default=False, help="Legacy Whisper mode: bypass FunASR Studio ASR/pipeline and use Whisper (Vulkan GPU / CPU int8)")
+    parser.add_argument("--speakers", type=int, default=None, help="Optional expected speaker count hint for --mode studio diarization")
+    parser.add_argument("--demucs-model", type=str, default=None, help="Demucs model override (e.g. 'htdemucs_ft' for maximum quality, 'htdemucs', 'htdemucs_6s')")
     parser.add_argument("--funny", action="store_true", help="Shortcut: Use hilarious desi street humor, cheap local Hindi jokes, and funny roast prompt")
     parser.add_argument("--style", type=str, default="viral", choices=["viral", "funny", "roast", "comedy"], help="Prompt style for Gemini ('viral' showrunner or 'funny' comedy roast)")
     parser.add_argument("--tts", "--tts-engine", type=str, default="elevenlabs", help="TTS Engine: 'elevenlabs' (default, ElevenLabs v4), 'google' (Google Flash 3.8 TTS fallback), 'sarvam', 'chirp', or 'omnivoice'")
@@ -2631,6 +2805,7 @@ def main():
 
     out_folder = Path(args.output) if args.output else Path.cwd() / "output"
     in_folder = Path(args.input_dir) if getattr(args, "input_dir", None) else None
+    use_whisper = bool(getattr(args, "whisper", False))
     pipeline = DubbingPipeline(
         input_dir=in_folder,
         output_dir=out_folder,
@@ -2639,6 +2814,7 @@ def main():
         debug=args.debug,
         registry_db=args.registry_db or None,
         enable_registry=not args.no_registry,
+        use_whisper=use_whisper,
     )
 
     if args.reorganize:
@@ -2673,12 +2849,17 @@ def main():
     )
 
     should_gen_meta = not args.no_metadata
-    if args.block_aligned:
+    explicit_mode_flag = any(f == "--mode" or f.startswith("--mode=") for f in sys.argv[1:])
+    if getattr(args, "dubbing_studio", False):
+        selected_dub_mode = "studio"
+    elif args.block_aligned:
         selected_dub_mode = "block_aligned"
     elif args.paragraph:
         selected_dub_mode = "paragraph"
+    elif use_whisper and not explicit_mode_flag:
+        selected_dub_mode = "block_aligned"
     else:
-        selected_dub_mode = args.mode or "block_aligned"
+        selected_dub_mode = args.mode or "studio"
 
     selected_style = "funny" if args.funny else args.style
     is_short = bool(args.short)
@@ -2710,6 +2891,8 @@ def main():
         delete_input=args.move_to_drive,
         thumbnail=args.thumbnail,
         capture_movie_details=bool(args.capture_movie_details or args.batch_urls),
+        num_speakers=getattr(args, "speakers", None),
+        demucs_model=getattr(args, "demucs_model", None),
     )
 
     if args.batch_urls:

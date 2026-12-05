@@ -260,6 +260,27 @@ CONDENSED_SHORT_DIRECTIVE = (
 )
 
 
+STUDIO_DUBBING_PROMPT = (
+    "You are an elite localization dubbing adapter (like ElevenLabs Dubbing Studio) for {target_language}.\n"
+    "Your mission is to translate multi-speaker dialogue & narration blocks faithfully into natural, expressive spoken {target_language} "
+    "that matches each speaker's gender, emotional tone, and strict time window.\n\n"
+    "### 1. FAITHFUL MULTI-SPEAKER DIALOGUE (NOT RECAP COMMENTARY):\n"
+    "- Translate what each speaker ACTUALLY says in their original person/perspective (first-person 'I/me/we', second-person 'you', or narrator if the source block is narration).\n"
+    "- NEVER rewrite character dialogue into third-person movie-recap commentary.\n"
+    "- Respect speaker tags `[Speaker: SPEAKER_XX (MALE|FEMALE)]` for grammatical gender (e.g., in Hindi: masculine 'कर रहा हूँ / गया था' vs feminine 'कर रही हूँ / गई थी') and relationship register (casual 'तुम/तू' vs formal 'आप').\n\n"
+    "### 2. SCRIPT & VOCABULARY RULES:\n"
+    "- If target language is Hindi: write natural conversational Hindi in native Devanagari script (देवनागरी), keeping natural everyday English loanwords (Phone, Doctor, Police, Car, System, Room, Bomb, etc.) in standard Latin English script. Zero Chinese/CJK characters, zero archaic textbook Sanskritized words.\n"
+    "- If target language is English or another Latin language: write crisp, natural spoken dialogue in that language with zero CJK/Devanagari.\n\n"
+    "### 3. SYNC-AWARE TIME-FITTING:\n"
+    "- Each block has `[Block #N | Speaker: ... | Window: X.Xs | Target: ~T words (Min: M1, Max: M2)]`.\n"
+    "- Match the target word budget closely so the actor's dubbed line fits cleanly inside the visual turn window without rushing or overflowing into the next speaker.\n"
+    "- Strip all `[Block #...]` metadata tags from your output.\n\n"
+    "### 4. STRICT SRT INTEGRITY:\n"
+    "- Output the EXACT same number of blocks with the EXACT original timestamps.\n"
+    "- Output raw valid SRT text ONLY. No markdown fences, no commentary."
+)
+
+
 def parse_time(time_str: str) -> float:
     time_str = time_str.strip().replace(",", ".")
     parts = time_str.split(":")
@@ -609,13 +630,11 @@ class SRTDubTranslator:
         self.model = model or "gemini-3.8-flash"
         self.system_prompt_template = system_prompt_template
         descending_models = [
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
             "gemini-3.8-flash",
             "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash",
-            "gemini-3-flash-preview",
-            "gemini-3.5-flash-lite",
-            "gemini-flash-latest",
         ]
         self.fallback_models = [self.model] + [m for m in descending_models if m != self.model]
 
@@ -1470,6 +1489,571 @@ class SRTDubTranslator:
         )
 
         return verified_srt, validation_report
+
+    LANG_NAMES = {
+        "en": "English", "hi": "Hindi", "es": "Spanish", "fr": "French",
+        "de": "German", "ja": "Japanese", "ko": "Korean", "zh": "Chinese",
+        "pt": "Portuguese", "ru": "Russian", "ar": "Arabic", "it": "Italian",
+        "id": "Indonesian", "fil": "Filipino", "tl": "Tagalog", "bn": "Bengali",
+    }
+
+    LANG_CPS = {
+        "en": 15.0, "hi": 14.0, "es": 15.5, "fr": 15.0, "de": 14.0,
+        "ja": 7.5, "ko": 8.0, "zh": 6.0, "pt": 15.0, "ru": 13.5, "ar": 13.0,
+    }
+
+    DIALECT_HINTS = {
+        "es-AR": "Rioplatense Spanish (Argentina): use voseo ('vos sos', 'tenés') and Argentinian vocabulary.",
+        "es-MX": "Mexican Spanish: natural everyday Mexican phrasing and 'ustedes'.",
+        "pt-BR": "Brazilian Portuguese: natural Brazilian phrasing and pronunciation.",
+        "hi-IN": "Conversational Indian Hindi (Hinglish-friendly): natural spoken Hindi in Devanagari with everyday English nouns in Latin script.",
+    }
+
+    @classmethod
+    def resolve_lang_code_and_name(cls, target_language: str) -> Tuple[str, str]:
+        raw = str(target_language or "Hindi").strip()
+        low = raw.lower()
+        for code, name in cls.LANG_NAMES.items():
+            if low == code or low.startswith(name.lower()):
+                return code, name
+        if "hinglish" in low:
+            return "hi", "Hindi"
+        return low[:2] or "hi", raw.split("(")[0].strip() or "Hindi"
+
+    @staticmethod
+    def transcript_fingerprint(speaker_blocks: List[Dict[str, Any]]) -> str:
+        import hashlib
+        texts = [str(b.get("text", "")).strip() for b in speaker_blocks]
+        return hashlib.sha256("\0".join(texts).encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _strip_reasoning(text: str) -> str:
+        cleaned = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE)
+        return cleaned.strip()
+
+    @staticmethod
+    def scrub_provider_error(err: Any) -> str:
+        s = str(err or "")
+        s = re.sub(r"(sk_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9_-]{8,})", "[REDACTED_KEY]", s)
+        return s[:220]
+
+    @classmethod
+    def _looks_like_target(cls, text: str, lang_code: str) -> bool:
+        stripped = re.sub(r"\[[a-zA-Z\s_-]+\]", "", str(text or "")).strip()
+        if lang_code not in ("zh", "ja") and re.search(r"[\u4e00-\u9fff]", stripped):
+            return False
+        letters = [ch for ch in stripped if ch.isalpha()]
+        if not letters:
+            return False
+        if lang_code == "hi":
+            dev = sum(1 for ch in letters if "\u0900" <= ch <= "\u097f")
+            # Allow Hinglish English loanwords while requiring Devanagari presence
+            return (dev / float(len(letters))) >= 0.35
+        if lang_code == "zh":
+            cjk = sum(1 for ch in letters if "\u4e00" <= ch <= "\u9fff")
+            return (cjk / float(len(letters))) >= 0.50
+        if lang_code == "ja":
+            jp = sum(1 for ch in letters if ("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff"))
+            return (jp / float(len(letters))) >= 0.40
+        if lang_code == "ko":
+            ko = sum(1 for ch in letters if "\uac00" <= ch <= "\ud7af")
+            return (ko / float(len(letters))) >= 0.50
+        if lang_code in ("ru", "ar", "bn"):
+            ranges = {"ru": ("\u0400", "\u04ff"), "ar": ("\u0600", "\u06ff"), "bn": ("\u0980", "\u09ff")}
+            lo, hi_c = ranges[lang_code]
+            cnt = sum(1 for ch in letters if lo <= ch <= hi_c)
+            return (cnt / float(len(letters))) >= 0.50
+        # Latin languages: ensure no CJK/Devanagari leakage
+        non_latin = sum(1 for ch in letters if ord(ch) > 0x024F)
+        return (non_latin / float(len(letters))) < 0.15
+
+    @classmethod
+    def _refine_output_ok(cls, direct_text: str, polished: str, lang_code: str, critique: str = "") -> bool:
+        if not polished or not polished.strip():
+            return False
+        if not cls._looks_like_target(polished, lang_code):
+            return False
+        if len(polished) > max(40, int(len(direct_text) * 1.85)):
+            return False
+        if critique and polished.strip().lower() == critique.strip().lower():
+            return False
+        return True
+
+    @classmethod
+    def _predict_rate_ratio(cls, text: str, lang_code: str, available_s: float) -> Tuple[float, float]:
+        spoken = re.sub(r"\[[a-zA-Z\s_-]+\]", "", str(text or "")).strip()
+        cps = cls.LANG_CPS.get(lang_code, 14.0)
+        est_dur = max(0.25, len(spoken) / cps)
+        ratio = est_dur / max(0.25, float(available_s))
+        return round(est_dur, 2), round(ratio, 3)
+
+    def extract_translation_context(
+        self,
+        speaker_blocks: List[Dict[str, Any]],
+        target_language: str,
+        manual_glossary: Optional[Dict[str, str]] = None,
+        cached_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        VoiceStudio Path B (Auto-Glossary):
+        Extracts THEME + up to 30 `TERM: SOURCE || TARGET` pairs over up to 12,000 chars,
+        cached by SHA-256 transcript fingerprint. Manual glossary entries always win.
+        """
+        lang_code, target_name = self.resolve_lang_code_and_name(target_language)
+        fp = self.transcript_fingerprint(speaker_blocks)
+        if cached_context and cached_context.get("fingerprint") == fp and not manual_glossary:
+            logger.info(f"[Translator] Reusing cached global brief (fingerprint={fp}, 0 LLM calls).")
+            return cached_context
+
+        lines: List[str] = []
+        char_count = 0
+        for b in speaker_blocks:
+            spk = b.get("speaker_id", "SPEAKER_00")
+            txt = str(b.get("text", "")).strip()
+            if not txt:
+                continue
+            entry = f"{spk}: {txt}"
+            if char_count + len(entry) > 12000:
+                break
+            lines.append(entry)
+            char_count += len(entry) + 1
+
+        theme = ""
+        auto_terms: Dict[str, str] = {}
+        if lines:
+            sys_prompt = (
+                "You are a dubbing terminology editor preparing a translation brief. The user\n"
+                "gives you the full source-language transcript of one video. Reply in this\n"
+                "exact plain-text format (no JSON, no code fences, no commentary):\n\n"
+                "THEME: one or two sentences — what the video is about, its register\n"
+                "(casual / formal / technical) and audience.\n"
+                "TERM: SOURCE || TARGET\n"
+                "TERM: SOURCE || TARGET\n\n"
+                "TERM lines list proper nouns (people, places, brands, product names) and\n"
+                f"recurring domain terms that must be translated identically every time, each\n"
+                f"with your preferred {target_name} rendering. At most 30 TERM lines;\n"
+                "fewer is better. Skip one-off words and anything trivially consistent."
+            )
+            user_prompt = (
+                f"Target language: {target_name}\n"
+                f"Transcript:\n" + "\n".join(lines)
+            )
+            try:
+                raw = self._strip_reasoning(self._call_gemini_with_retry(user_prompt, sys_prompt, temperature=0.2))
+                for ln in raw.splitlines():
+                    s = ln.strip()
+                    if s.upper().startswith("THEME:"):
+                        theme = s.split(":", 1)[1].strip()
+                    elif "||" in s:
+                        body = re.sub(r"^TERM:\s*", "", s, flags=re.IGNORECASE)
+                        src, tgt = [p.strip() for p in body.split("||", 1)]
+                        if src and tgt and len(auto_terms) < 30:
+                            auto_terms[src] = tgt
+            except Exception as exc:
+                logger.warning(f"[Translator] Global context extraction skipped ({self.scrub_provider_error(exc)}).")
+
+        # Merge manual glossary on top so manual entries always win (case-insensitive source match)
+        merged_terms: Dict[str, str] = {}
+        manual_low = set()
+        for k, v in (manual_glossary or {}).items():
+            ks, vs = str(k).strip(), str(v).strip()
+            if ks and vs:
+                merged_terms[ks] = vs
+                manual_low.add(ks.lower())
+        for k, v in auto_terms.items():
+            if k.lower() not in manual_low:
+                merged_terms[k] = v
+
+        term_pairs = [{"source": k, "target": v} for k, v in list(merged_terms.items())[:35]]
+        clauses: List[str] = []
+        if theme:
+            clauses.append(f"Video context: {theme}")
+        if term_pairs:
+            bullets = "\n".join(f"- {p['source']} -> {p['target']}" for p in term_pairs)
+            clauses.append(f"Terminology — render every occurrence of a source term exactly as its target:\n{bullets}")
+        context_clause = "\n\n".join(clauses)
+        if context_clause:
+            logger.info(f"[Translator] Extracted global dubbing brief (fp={fp}, {len(term_pairs)} term(s)).")
+        return {
+            "theme": theme,
+            "terms": term_pairs,
+            "context_clause": context_clause,
+            "fingerprint": fp,
+            "lang_code": lang_code,
+        }
+
+    def _reflect_and_polish_batch(
+        self,
+        enriched_clips: List[Dict[str, Any]],
+        target_language: str,
+        context_clause: str = "",
+        budget_sec: float = 180.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        VoiceStudio Path C / §7 Reflect + Adapt/Polish pass with divergence guard
+        and 180s budget. Stores pre-polish draft in `literal`.
+        """
+        lang_code, target_name = self.resolve_lang_code_and_name(target_language)
+        t_start = time.time()
+        if not enriched_clips:
+            return enriched_clips
+
+        # Review + Polish in compact chunks for speed within budget
+        chunk_size = 25
+        for start_i in range(0, len(enriched_clips), chunk_size):
+            if time.time() - t_start > budget_sec:
+                logger.warning("[Translator] Reflect budget (180s) reached; keeping direct translations for remaining clips.")
+                break
+            chunk = enriched_clips[start_i : start_i + chunk_size]
+            review_lines = [
+                f"ID={c['index']} | Slot={max(0.3, float(c['end'])-float(c['start'])):.2f}s | "
+                f"Speaker={c['speaker_id']} ({c['gender']}) | Source={c['source_text']} | Draft={c['target_text']}"
+                for c in chunk
+            ]
+            review_sys = (
+                f"You are a professional dubbing script editor for {target_name}.\n"
+                "Critique each draft in 1 short sentence focusing on: natural spoken idiom, emotional tone, "
+                "time-slot length, and glossary adherence. Output JSON object mapping ID string to critique."
+            )
+            if context_clause:
+                review_sys += f"\n\n{context_clause}"
+            try:
+                raw_rev = self._strip_reasoning(self._call_gemini_with_retry("\n".join(review_lines), review_sys, temperature=0.2))
+                rev_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_rev, flags=re.IGNORECASE)
+                critiques = json.loads(rev_clean)
+            except Exception:
+                continue
+
+            if time.time() - t_start > budget_sec:
+                break
+
+            polish_lines = [
+                f"ID={c['index']} | Slot={max(0.3, float(c['end'])-float(c['start'])):.2f}s | "
+                f"Source={c['source_text']} | Draft={c['target_text']} | Critique={critiques.get(str(c['index']), 'OK')}"
+                for c in chunk
+            ]
+            polish_sys = (
+                f"You are a cinematic dubbing writer for {target_name}.\n"
+                "Rewrite each draft using the editor's critique so it sounds natural, in-character, and fits the slot.\n"
+                "Prefer the same length or shorter than the draft. Never add facts not in the source. "
+                f"Stay strictly in {target_name} script. Output JSON object mapping ID string to final spoken line."
+            )
+            if context_clause:
+                polish_sys += f"\n\n{context_clause}"
+            try:
+                raw_pol = self._strip_reasoning(self._call_gemini_with_retry("\n".join(polish_lines), polish_sys, temperature=0.2))
+                pol_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_pol, flags=re.IGNORECASE)
+                polished_map = json.loads(pol_clean)
+                for c in chunk:
+                    cid_str = str(c["index"])
+                    pol_txt = str(polished_map.get(cid_str, "")).strip()
+                    crit_txt = str(critiques.get(cid_str, ""))
+                    if pol_txt and pol_txt != c["target_text"] and self._refine_output_ok(c["target_text"], pol_txt, lang_code, crit_txt):
+                        c["literal"] = c["target_text"]
+                        c["target_text"] = pol_txt
+            except Exception:
+                continue
+        return enriched_clips
+
+    def autofit_overflow_clips(
+        self,
+        overflow_clips: List[Dict[str, Any]],
+        target_language: str,
+        context_clause: str = "",
+    ) -> Dict[int, str]:
+        """
+        Tighten only clips whose synthesized audio overflowed their visual slot,
+        preserving meaning and speaker gender while cutting excess syllables.
+        Returns mapping `{clip_id: tightened_target_text}`.
+        """
+        if not overflow_clips:
+            return {}
+        _, target_name = self.resolve_lang_code_and_name(target_language)
+        items = []
+        for c in overflow_clips:
+            slot = max(0.3, float(c["end"]) - float(c["start"]))
+            target_words = max(2, round(slot * 2.35))
+            items.append(
+                f"ID={c['id']} | Speaker={c.get('speaker_id')} ({c.get('gender', 'male')}) | "
+                f"Slot={slot:.2f}s (Max ~{target_words} words) | Current={c.get('target_text', '')} | "
+                f"Source={c.get('source_text', '')}"
+            )
+
+        sys_inst = (
+            f"You are an expert dubbing dialogue editor for {target_name}.\n"
+            "Shorten each overflowing line so it fits naturally within its time slot in spoken speech, "
+            "keeping the exact meaning, speaker gender, and natural tone.\n"
+            "Output ONLY valid JSON object mapping clip ID string to tightened text, e.g. {\"3\": \"...\"}."
+        )
+        if context_clause:
+            sys_inst += f"\n\n{context_clause}"
+        try:
+            raw = self._strip_reasoning(self._call_gemini_with_retry("\n".join(items), sys_inst, temperature=0.2))
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+            parsed = json.loads(cleaned)
+            return {int(k): str(v).strip() for k, v in parsed.items() if str(v).strip()}
+        except Exception as exc:
+            logger.warning(f"[Translator] Autofit pass skipped ({self.scrub_provider_error(exc)}).")
+            return {}
+
+    def translate_studio_dialogue(
+        self,
+        speaker_blocks: List[Dict[str, Any]],
+        speaker_profiles: Dict[str, Dict[str, Any]],
+        target_language: str = DEFAULT_TARGET_LANGUAGE,
+        batch_size: int = 40,
+        temperature: float = 0.2,
+        tts_engine: Optional[str] = "elevenlabs",
+        anti_accent: bool = False,
+        manual_glossary: Optional[Dict[str, str]] = None,
+        cached_context: Optional[Dict[str, Any]] = None,
+        quality: str = "cinematic",
+        dialect: Optional[str] = None,
+        translation_instructions: Optional[str] = None,
+    ) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
+        """
+        VoiceStudio-aligned multi-speaker Dubbing Studio translation (JSON-keyed):
+          - Full language names + optional dialect & JSON-encoded style brief
+          - Auto-glossary pre-pass (cached by SHA-256 fingerprint, manual glossary wins)
+          - JSON object mapping `{id: translated_line}` for exact 1:1 clip alignment
+          - Batched script-ratio validation & repair (at most 1 repair call per chunk, no per-clip key storm)
+          - Optional Reflect + Polish pass (`quality='cinematic'|'autofit'`) with divergence guard
+          - Predicted rate_ratio & duration plan (`fit` / `tight` / `impossible`) per clip
+        """
+        lang_code, target_name = self.resolve_lang_code_and_name(target_language)
+        is_english = (lang_code == "en")
+
+        sys_parts = [
+            f"You are an elite multi-speaker localization dubbing adapter (like ElevenLabs Dubbing Studio) for {target_name}.",
+            f"Translate EVERY dialogue/narration item cleanly into natural, expressive spoken {target_name} matching speaker gender, emotion, and time window.",
+            "### STRICT RULES:",
+            "1. FAITHFUL DIALOGUE: Keep original person/perspective ('I/me/we', 'you', narrator). NEVER turn dialogue into third-person recap commentary.",
+            f"2. SPEAKER GENDER: Respect each item's `gender` ('male' vs 'female') for grammatical agreement in {target_name} (e.g., Hindi 'रहा हूँ/गया' vs 'रही हूँ/गई').",
+            "3. SPLIT-SENTENCE CONTINUITY & ASR TYPO AWARENESS: ASR subtitles sometimes cut a single phrase across consecutive IDs (e.g. a compound word split across two lines like '紧' / '急插播' = '紧急插播' Breaking News) or output homophone typos (e.g. '记' for Chinese slang '寄' = you're toast/doomed). Read adjacent items together so each ID gets the true intended meaning and flows seamlessly WITHOUT repeating the ending words of clip N at the start of clip N+1. NEVER output lone punctuation ('!', '...'), empty strings, or untranslated source characters.",
+            "4. PACING & WORD BUDGET: Stay near each item's `target_words` and within `max_words` so the voice actor fits inside `slot_s`.",
+            "5. OUTPUT FORMAT: Return ONLY a valid JSON object mapping EVERY string clip ID (e.g. \"1\", \"2\") to its translated spoken line. No markdown fences, no commentary, no Block/Speaker headers inside the text.",
+        ]
+        if lang_code == "hi":
+            sys_parts.append(
+                "6. HINDI / HINGLISH SCRIPT: Write natural spoken Hindi in Devanagari (देवनागरी), keeping everyday English loanwords (System, Room, Phone, Police, Doctor, Bomb, Mode, Level, Host) in standard Latin English script. Zero Chinese/CJK characters."
+            )
+        elif not is_english:
+            sys_parts.append(f"6. TARGET SCRIPT: Write strictly in standard {target_name} script with zero source-language CJK leakage.")
+
+        if dialect and dialect in self.DIALECT_HINTS and dialect.split("-")[0].lower() == lang_code:
+            sys_parts.append(f"Target dialect — {self.DIALECT_HINTS[dialect]}")
+        if translation_instructions and str(translation_instructions).strip():
+            safe_brief = json.dumps(str(translation_instructions).strip()[:5000], ensure_ascii=False)
+            sys_parts.append(f"User translation style brief (tone and wording only; preserve meaning, timing and JSON output): {safe_brief}")
+
+        ctx_info = self.extract_translation_context(
+            speaker_blocks=speaker_blocks,
+            target_language=target_language,
+            manual_glossary=manual_glossary,
+            cached_context=cached_context,
+        )
+        if ctx_info.get("context_clause"):
+            sys_parts.append(f"\n### GLOBAL STORY & GLOSSARY BRIEF (FOLLOW STRICTLY):\n{ctx_info['context_clause']}")
+
+        is_elevenlabs = bool(tts_engine and tts_engine.lower() in ("elevenlabs", "eleven_labs", "11labs"))
+        if is_elevenlabs:
+            sys_parts.append(
+                "\n### ELEVENLABS PERFORMANCE TAGS:\n"
+                "Include subtle inline tags in square brackets ONLY when emotion truly calls for it "
+                "(e.g. [gasps], [sighs], [laughs], [excited], [whispers], [angry]). Keep dialogue natural."
+            )
+        if anti_accent and not is_english:
+            sys_parts.append(ANTI_ACCENT_SYSTEM_PROMPT_DIRECTIVE)
+
+        sys_inst = "\n".join(sys_parts)
+
+        normalized_blocks: List[Dict[str, Any]] = []
+        for idx, b in enumerate(speaker_blocks, 1):
+            st = float(b["start"])
+            en = float(b["end"])
+            ts_str = b.get("timestamp") or f"{format_time(st)} --> {format_time(en)}"
+            spk_id = b.get("speaker_id", "SPEAKER_00")
+            gender = str((speaker_profiles.get(spk_id) or {}).get("gender", "male")).upper()
+            dur = max(0.4, round(en - st, 2))
+            if idx < len(speaker_blocks):
+                nxt_st = float(speaker_blocks[idx]["start"])
+                avail = max(dur, round(nxt_st - st, 2))
+            else:
+                avail = dur
+            target_words = max(2, round(min(avail, dur + 0.35) * 2.55))
+            min_words = max(1, round(target_words * 0.65))
+            max_words = max(min_words + 1, round(target_words * 1.25))
+            normalized_blocks.append({
+                "index": int(b.get("index", idx)),
+                "start_sec": st,
+                "end_sec": en,
+                "start": st,
+                "end": en,
+                "duration": dur,
+                "timestamp": ts_str,
+                "text": str(b.get("text", "")).strip(),
+                "speaker_id": spk_id,
+                "gender": gender,
+                "window": avail,
+                "target_words": target_words,
+                "min_words": min_words,
+                "max_words": max_words,
+            })
+
+        def _parse_json_map(raw_str: str) -> Dict[str, str]:
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw_str or "").strip(), flags=re.IGNORECASE).strip()
+            obj = None
+            try:
+                obj = json.loads(cleaned)
+            except Exception:
+                m = re.search(r"\{[\s\S]*\}", cleaned)
+                if m:
+                    try:
+                        obj = json.loads(m.group(0))
+                    except Exception:
+                        obj = None
+            if not isinstance(obj, dict):
+                return {}
+            out: Dict[str, str] = {}
+            for k, v in obj.items():
+                val = re.sub(r"\[\s*Block\s*#?\d+[^\]]*\]\s*", "", str(v or ""), flags=re.IGNORECASE).strip()
+                # Strip leaked SRT timestamps if a model accidentally echoed them
+                val = re.sub(r"^\d+\s*\n\d{1,2}:\d{2}:\d{2}[,\.]\d{1,3}\s*-->[^\n]*\n", "", val).strip()
+                out[str(k).strip()] = " ".join(val.split())
+            return out
+
+        translated_map: Dict[str, str] = {}
+        eff_batch = max(1, min(int(batch_size or 40), 40))
+        for start_i in range(0, len(normalized_blocks), eff_batch):
+            chunk = normalized_blocks[start_i : start_i + eff_batch]
+            payload = [
+                {
+                    "id": str(cb["index"]),
+                    "speaker": cb["speaker_id"],
+                    "gender": cb["gender"].lower(),
+                    "slot_s": cb["window"],
+                    "target_words": cb["target_words"],
+                    "max_words": cb["max_words"],
+                    "text": cb["text"],
+                }
+                for cb in chunk
+            ]
+            context_note = ""
+            if start_i > 0:
+                prev_ctx = normalized_blocks[max(0, start_i - 2) : start_i]
+                context_note = "Previous context (DO NOT include these IDs in output JSON):\n" + "\n".join(
+                    f"- {p['speaker_id']} ({p['gender'].lower()}): {p['text']}" for p in prev_ctx
+                ) + "\n\n"
+
+            prompt = (
+                f"{context_note}"
+                f"Translate all {len(chunk)} dialogue items below into {target_name}.\n"
+                f"Return ONLY a JSON object with string keys {{{', '.join(repr(str(c['index'])) for c in chunk[:3])}, ...}}.\n\n"
+                + json.dumps(payload, ensure_ascii=False, indent=2)
+            )
+            try:
+                raw = self._strip_reasoning(self._call_gemini_with_retry(prompt, sys_inst, temperature=temperature))
+                translated_map.update(_parse_json_map(raw))
+            except Exception as exc:
+                logger.warning(f"[Translator] Batch translation error ({self.scrub_provider_error(exc)}).")
+
+        # Batched single repair pass for any missing or wrong-script IDs (never 19 individual API calls)
+        bad_indices = [
+            idx_pos for idx_pos, cb in enumerate(normalized_blocks)
+            if not (translated_map.get(str(cb["index"])) and self._looks_like_target(translated_map[str(cb["index"])], lang_code))
+        ]
+        if bad_indices:
+            repair_items = []
+            for pos in bad_indices:
+                cb = normalized_blocks[pos]
+                prev_t = normalized_blocks[pos - 1]["text"] if pos > 0 else ""
+                next_t = normalized_blocks[pos + 1]["text"] if pos + 1 < len(normalized_blocks) else ""
+                repair_items.append({
+                    "id": str(cb["index"]),
+                    "speaker": cb["speaker_id"],
+                    "gender": cb["gender"].lower(),
+                    "slot_s": cb["window"],
+                    "max_words": cb["max_words"],
+                    "prev_context": prev_t,
+                    "text": cb["text"],
+                    "next_context": next_t,
+                })
+            repair_sys = (
+                f"{sys_inst}\n\n"
+                f"CRITICAL REPAIR: Previous output missed or wrote non-{target_name} text for the IDs below. "
+                f"Using prev_context/next_context for split phrases, translate EVERY item completely into {target_name} script. "
+                f"NEVER return ellipses '...', single punctuation, or empty strings. Output ONLY valid JSON mapping id -> translated text."
+            )
+            try:
+                raw_rep = self._strip_reasoning(
+                    self._call_gemini_with_retry(json.dumps(repair_items, ensure_ascii=False, indent=2), repair_sys, temperature=0.15)
+                )
+                for rk, rv in _parse_json_map(raw_rep).items():
+                    if rv and self._looks_like_target(rv, lang_code):
+                        translated_map[rk] = rv
+            except Exception as exc:
+                logger.warning(f"[Translator] Batched repair skipped ({self.scrub_provider_error(exc)}).")
+
+        enriched_out: List[Dict[str, Any]] = []
+        for orig_b in normalized_blocks:
+            cid_str = str(orig_b["index"])
+            txt = translated_map.get(cid_str, "").strip()
+            if not txt:
+                txt = orig_b["text"]
+            enriched_out.append({
+                "index": orig_b["index"],
+                "start": orig_b["start_sec"],
+                "end": orig_b["end_sec"],
+                "speaker_id": orig_b["speaker_id"],
+                "gender": orig_b["gender"].lower(),
+                "source_text": orig_b["text"],
+                "target_text": txt,
+            })
+
+        # VoiceStudio Path C / §7 Reflect + Polish pass
+        if quality in ("cinematic", "autofit"):
+            enriched_out = self._reflect_and_polish_batch(
+                enriched_clips=enriched_out,
+                target_language=target_language,
+                context_clause=ctx_info.get("context_clause", ""),
+            )
+
+        # Build verified_srt, run post-filters, and sync cleaned lines back to enriched_out
+        raw_srt_lines = [
+            f"{orig_b['index']}\n{orig_b['timestamp']}\n{item['target_text']}\n"
+            for orig_b, item in zip(normalized_blocks, enriched_out)
+        ]
+        verified_srt = "\n".join(raw_srt_lines).strip() + "\n"
+        if is_elevenlabs:
+            verified_srt = enforce_whisper_limit(verified_srt, max_whispers=2)
+        if anti_accent and not is_english:
+            verified_srt = balance_consecutive_english(verified_srt)
+        parsed_final = parse_srt(verified_srt)
+        if len(parsed_final) == len(enriched_out):
+            for item, pf in zip(enriched_out, parsed_final):
+                if pf["text"].strip():
+                    item["target_text"] = pf["text"].strip()
+
+        # Stamp predicted speech rate ratio & duration plan per clip
+        for orig_b, item in zip(normalized_blocks, enriched_out):
+            avail_s = float(orig_b["window"])
+            est_dur, rate_ratio = self._predict_rate_ratio(item["target_text"], lang_code, avail_s)
+            status_str = "fit" if rate_ratio <= 1.05 else ("tight" if rate_ratio <= 1.25 else "impossible")
+            item["rate_ratio"] = rate_ratio
+            item["plan"] = {
+                "status": status_str,
+                "available_s": round(avail_s, 2),
+                "est_dur_s": est_dur,
+            }
+
+        report: Dict[str, Any] = {
+            "total_blocks": len(normalized_blocks),
+            "repaired_count": len(bad_indices),
+            "translation_context": ctx_info,
+            "quality_used": quality,
+            "warnings": [],
+        }
+        return verified_srt, enriched_out, report
 
     def transliterate_srt_to_hinglish(
         self,

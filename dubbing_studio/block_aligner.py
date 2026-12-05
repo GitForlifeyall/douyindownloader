@@ -37,36 +37,98 @@ _FFMPEG_NVENC_AVAIL: Optional[bool] = None
 
 
 def _get_word_align_whisper_model():
-    """Singleton cache for faster-whisper base model used for word-synced ASS captions (CUDA preferred, CPU fallback)."""
+    """Singleton cache for faster-whisper base model (CPU int8 fallback when CUDA unavailable)."""
     global _WORD_ALIGN_WHISPER_CACHE
     with _WORD_ALIGN_WHISPER_LOCK:
         if _WORD_ALIGN_WHISPER_CACHE is None:
             from faster_whisper import WhisperModel
             import torch
-            dev = "cuda" if torch.cuda.is_available() else "cpu"
-            ctype = "float16" if dev == "cuda" else "int8"
-            try:
-                if dev == "cuda":
+            if torch.cuda.is_available():
+                try:
                     torch.cuda.empty_cache()
-                _WORD_ALIGN_WHISPER_CACHE = WhisperModel("base", device=dev, compute_type=ctype)
-                print(f"[Block Aligner] Loaded Word-Sync Whisper (base, {dev}, {ctype}).")
-            except Exception as e:
-                print(f"[Block Aligner] CUDA Whisper init error ({e}); falling back to CPU int8...")
-                _WORD_ALIGN_WHISPER_CACHE = WhisperModel("base", device="cpu", compute_type="int8")
+                    _WORD_ALIGN_WHISPER_CACHE = WhisperModel("base", device="cuda", compute_type="float16")
+                    print("[Block Aligner] Loaded Word-Sync Whisper (base, cuda, float16).")
+                    return _WORD_ALIGN_WHISPER_CACHE
+                except Exception as e:
+                    print(f"[Block Aligner] CUDA Whisper init error ({e}); falling back to CPU int8...")
+            _WORD_ALIGN_WHISPER_CACHE = WhisperModel("base", device="cpu", compute_type="int8", cpu_threads=6)
+            print("[Block Aligner] Loaded Word-Sync Whisper (base, cpu, int8).")
         return _WORD_ALIGN_WHISPER_CACHE
+
+
+_FFMPEG_ENCODER_CACHE: Dict[str, bool] = {}
+
+
+def _ffmpeg_probe_encoder(codec: str) -> bool:
+    """Probe whether FFmpeg can actually initialize hardware encoder `codec`."""
+    if codec in _FFMPEG_ENCODER_CACHE:
+        return _FFMPEG_ENCODER_CACHE[codec]
+    ok = False
+    try:
+        enc_res = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5)
+        if codec in (enc_res.stdout or ""):
+            probe = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "nullsrc=s=128x128:d=0.1",
+                    "-c:v", codec, "-pix_fmt", "yuv420p", "-f", "null", "-",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            ok = probe.returncode == 0
+    except Exception:
+        ok = False
+    _FFMPEG_ENCODER_CACHE[codec] = ok
+    return ok
 
 
 def _ffmpeg_has_nvenc() -> bool:
     """Detect whether FFmpeg supports hardware h264_nvenc encoding."""
-    global _FFMPEG_NVENC_AVAIL
-    if _FFMPEG_NVENC_AVAIL is not None:
-        return _FFMPEG_NVENC_AVAIL
+    return _ffmpeg_probe_encoder("h264_nvenc")
+
+
+def _ffmpeg_has_amf() -> bool:
+    """Detect whether FFmpeg supports hardware h264_amf (AMD) encoding."""
+    return _ffmpeg_probe_encoder("h264_amf")
+
+
+_FFMPEG_VULKAN_DEV_CACHE: Optional[int] = -2  # -2 = unprobed, -1 = unavailable
+
+
+def _ffmpeg_vulkan_filter_dev() -> Optional[int]:
+    """Return Vulkan device index if scale_vulkan + gblur_vulkan + overlay_vulkan work, else None."""
+    global _FFMPEG_VULKAN_DEV_CACHE
+    if _FFMPEG_VULKAN_DEV_CACHE != -2:
+        return None if _FFMPEG_VULKAN_DEV_CACHE < 0 else _FFMPEG_VULKAN_DEV_CACHE
+    dev_idx = 0
     try:
-        res = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5)
-        _FFMPEG_NVENC_AVAIL = "h264_nvenc" in (res.stdout or "")
+        root = Path(__file__).resolve().parent.parent
+        cli = root / "tools" / "whisper_vulkan" / "whisper-cli.exe"
+        if cli.exists():
+            pr = subprocess.run([str(cli), "-h"], capture_output=True, text=True, timeout=5)
+            out = (pr.stdout or "") + "\n" + (pr.stderr or "")
+            for m in re.finditer(r"ggml_vulkan:\s*(\d+)\s*=.*?\|\s*uma:\s*(\d+)", out):
+                if m.group(2) == "0":
+                    dev_idx = int(m.group(1))
+                    break
+        test = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-init_hw_device", f"vulkan=vk:{dev_idx}", "-filter_hw_device", "vk",
+                "-f", "lavfi", "-i", "nullsrc=s=128x128:d=0.1",
+                "-filter_complex", "[0:v]format=nv12,hwupload,scale_vulkan=128:128,gblur_vulkan=sigma=4,hwdownload,format=nv12[out]",
+                "-map", "[out]", "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        _FFMPEG_VULKAN_DEV_CACHE = dev_idx if test.returncode == 0 else -1
     except Exception:
-        _FFMPEG_NVENC_AVAIL = False
-    return _FFMPEG_NVENC_AVAIL
+        _FFMPEG_VULKAN_DEV_CACHE = -1
+    return None if _FFMPEG_VULKAN_DEV_CACHE < 0 else _FFMPEG_VULKAN_DEV_CACHE
 
 # Ensure repo root is on sys.path
 root_dir = Path(__file__).resolve().parent.parent
@@ -535,7 +597,15 @@ def synthesize_all_blocks(
             return _cascade_to_next("elevenlabs", "no active ElevenLabs keys remaining", "block_elevenlabs_*.mp3")
 
         active_speaker = voice if (voice and voice.lower() not in ("shubh", "arvind", "amartya", "puck", "ludo", "enzo")) else "roger"
-        el_lang = "en" if str(target_lang or "").strip().lower().startswith("en") else "hi"
+        _tl = str(target_lang or "").strip().lower()
+        if _tl.startswith("en"):
+            el_lang = "en"
+        elif _tl.startswith("indones") or _tl == "id":
+            el_lang = "id"
+        elif any(k in _tl for k in ("filipino", "tagalog", "philip", "fil", "tl")):
+            el_lang = "fil"
+        else:
+            el_lang = "hi"
         tts = ElevenLabsTTS(default_voice=active_speaker, language_code=el_lang, model="eleven_v4_turbo")
         max_workers = min(20, max(2, len(active_keys)))
 
@@ -1392,6 +1462,7 @@ def align_video_and_audio_blocks(
     pre_fc = ""
     pre_out_pad = "[0:v]"
     linear_crop_vf = ""
+    vk_filter_dev: Optional[int] = None
     if crop_spec:
         cmode = crop_spec.get("crop_mode")
         if cmode == "reels_blur":
@@ -1400,14 +1471,32 @@ def align_video_and_audio_blocks(
                 f"1080x1920 ({float(crop_spec.get('zoom', 1.15)):.2f}x foreground + blurred bars)"
             )
             c_pref = crop_spec.get("crop_prefix", "")
-            pre_fc = (
-                f"[0:v]{c_pref}split=2[mc_fg][mc_bg];"
-                f"[mc_bg]scale=1080:1920:force_original_aspect_ratio=increase,"
-                f"crop=1080:1920,boxblur=30:3[mc_bg_blur];"
-                f"[mc_fg]scale={crop_spec['scale_w']}:{crop_spec['fg_scaled_h']}:flags=bicubic,"
-                f"crop=1080:{crop_spec['fg_crop_h']}:{crop_spec['fg_crop_x']}:{crop_spec['fg_crop_y']}[mc_fg_zoom];"
-                f"[mc_bg_blur][mc_fg_zoom]overlay=(W-w)/2:(H-h)/2[mc_out]"
-            )
+            fg_x = int(crop_spec.get("fg_crop_x", 0))
+            fg_y = int(crop_spec.get("fg_crop_y", 0))
+            fg_sw = int(crop_spec.get("scale_w", 1080))
+            fg_sh = int(crop_spec.get("fg_scaled_h", 608))
+            fg_ch = int(crop_spec.get("fg_crop_h", fg_sh))
+            vk_dev = _ffmpeg_vulkan_filter_dev() if (fg_x == 0 and fg_y == 0 and fg_sw == 1080 and fg_sh == fg_ch) else None
+            if vk_dev is not None:
+                vk_filter_dev = vk_dev
+                bg_y = max(0, (1920 - fg_ch) // 2)
+                print(f"[Block Aligner GPU Filter] Using Vulkan (device {vk_dev}) for scale_vulkan + gblur_vulkan + overlay_vulkan")
+                pre_fc = (
+                    f"[0:v]{c_pref}split=2[mc_fg_in][mc_bg_in];"
+                    f"[mc_bg_in]crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',format=nv12,hwupload,"
+                    f"scale_vulkan=1080:1920,gblur_vulkan=sigma=20[mc_bg_blur];"
+                    f"[mc_fg_in]format=nv12,hwupload,scale_vulkan=1080:{fg_ch}[mc_fg_zoom];"
+                    f"[mc_bg_blur][mc_fg_zoom]overlay_vulkan=x=0:y={bg_y},hwdownload,format=nv12[mc_out]"
+                )
+            else:
+                pre_fc = (
+                    f"[0:v]{c_pref}split=2[mc_fg][mc_bg];"
+                    f"[mc_bg]scale=1080:1920:force_original_aspect_ratio=increase,"
+                    f"crop=1080:1920,boxblur=30:3[mc_bg_blur];"
+                    f"[mc_fg]scale={crop_spec['scale_w']}:{crop_spec['fg_scaled_h']}:flags=bicubic,"
+                    f"crop=1080:{crop_spec['fg_crop_h']}:{crop_spec['fg_crop_x']}:{crop_spec['fg_crop_y']}[mc_fg_zoom];"
+                    f"[mc_bg_blur][mc_fg_zoom]overlay=(W-w)/2:(H-h)/2[mc_out]"
+                )
             pre_out_pad = "[mc_out]"
         elif crop_spec.get("vf"):
             print(f"[Block Aligner Single-Pass] {cmode.capitalize()} filter fused into final encode ({v_w}x{v_h}).")
@@ -1415,11 +1504,13 @@ def align_video_and_audio_blocks(
 
     vf_parts = ([linear_crop_vf] if linear_crop_vf else []) + vf_post
 
-    cmd_mux_base = [
-        "ffmpeg", "-y", "-threads", "0",
+    cmd_mux_base = ["ffmpeg", "-y", "-threads", "0"]
+    if vk_filter_dev is not None:
+        cmd_mux_base.extend(["-init_hw_device", f"vulkan=vk:{vk_filter_dev}", "-filter_hw_device", "vk"])
+    cmd_mux_base.extend([
         "-i", str(clean_video_path),
         "-i", str(final_audio_path),
-    ]
+    ])
     clean_wm = " ".join(str(watermark or "").strip().split())
     if clean_wm:
         from .watermark import create_watermark_strip_png, build_watermark_filter_complex
@@ -1466,26 +1557,26 @@ def align_video_and_audio_blocks(
     ]
     mux_log = work_dir / "ffmpeg_mux.log"
     res = None
+    last_cmd = None
+    encoder_candidates = []
     if _ffmpeg_has_nvenc():
-        nv_cmd = cmd_mux_base + [
-            "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"
-        ] + tail_flags
+        encoder_candidates.append(("NVENC", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"]))
+    if _ffmpeg_has_amf():
+        encoder_candidates.append(("AMD AMF", ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19", "-qp_b", "21", "-pix_fmt", "yuv420p"]))
+    encoder_candidates.append(("CPU libx264", ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]))
+
+    for label, enc_flags in encoder_candidates:
+        last_cmd = cmd_mux_base + enc_flags + tail_flags
         with open(mux_log, "w", encoding="utf-8", errors="replace") as f_log:
-            res = subprocess.run(nv_cmd, stdout=f_log, stderr=subprocess.STDOUT)
-        if res.returncode != 0:
-            print("[Block Aligner] NVENC fallback -> retrying cleanly with CPU libx264...")
+            res = subprocess.run(last_cmd, stdout=f_log, stderr=subprocess.STDOUT)
+        if res.returncode == 0:
+            break
+        print(f"[Block Aligner] {label} fallback -> trying next encoder...")
 
     if res is None or res.returncode != 0:
-        cpu_cmd = cmd_mux_base + [
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"
-        ] + tail_flags
-        with open(mux_log, "w", encoding="utf-8", errors="replace") as f_log:
-            res = subprocess.run(cpu_cmd, stdout=f_log, stderr=subprocess.STDOUT)
-
-    if res.returncode != 0:
         err_tail = mux_log.read_text(encoding="utf-8", errors="replace")[-1000:]
         print(f"[Block Aligner] Mux Error:\n{err_tail}")
-        raise subprocess.CalledProcessError(res.returncode, cpu_cmd, output=err_tail)
+        raise subprocess.CalledProcessError(res.returncode if res else 1, last_cmd or cmd_mux_base, output=err_tail)
 
     print(f"\n🎉 [SUCCESS] Uniform Aligned Video Ready!")
     print(f"   📹 File: {output_video_path}")

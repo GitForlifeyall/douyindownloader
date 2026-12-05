@@ -624,6 +624,199 @@ async def run_fast_test(payload: Dict[str, Any] = None):
     return {"ok": True, "message": f"Started {active_task_name}"}
 
 
+# ==============================================================================
+# DUBBING STUDIO API (ElevenLabs Dubbing Studio Clone Workspace)
+# ==============================================================================
+def _find_studio_project_dir(project_id: str) -> Path:
+    safe_id = Path(project_id).name
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Invalid project_id")
+    if OUTPUT_DIR.exists():
+        for pjson in OUTPUT_DIR.rglob("project.json"):
+            if pjson.parent.name == safe_id and pjson.parent.parent.name == "studio":
+                return pjson.parent
+    raise HTTPException(status_code=404, detail=f"Studio project '{project_id}' not found")
+
+
+@app.get("/api/studio/projects")
+async def list_studio_projects():
+    projects = []
+    if OUTPUT_DIR.exists():
+        for pjson in sorted(OUTPUT_DIR.rglob("project.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            if pjson.parent.parent.name != "studio":
+                continue
+            try:
+                data = json.loads(pjson.read_text(encoding="utf-8"))
+                projects.append({
+                    "project_id": data.get("project_id", pjson.parent.name),
+                    "title": data.get("title", pjson.parent.name),
+                    "target_lang": data.get("target_lang", "Hindi"),
+                    "engine": data.get("engine", "elevenlabs"),
+                    "speakers_count": len(data.get("speakers", {})),
+                    "clips_count": len(data.get("clips", [])),
+                    "updated_at": data.get("updated_at", ""),
+                    "final_video": data.get("final_video", ""),
+                })
+            except Exception:
+                continue
+    return {"projects": projects}
+
+
+@app.get("/api/studio/project/{project_id}")
+async def get_studio_project(project_id: str):
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from dubbing_studio.diarizer import PROVIDER_VOICE_ROSTERS
+    from dubbing_studio.studio_project import StudioProject
+
+    proj_dir = _find_studio_project_dir(project_id)
+    proj = StudioProject(proj_dir)
+    return {
+        "project": proj.data,
+        "rosters": PROVIDER_VOICE_ROSTERS,
+    }
+
+
+@app.post("/api/studio/start")
+async def start_studio_pipeline(payload: Dict[str, Any]):
+    global active_process, active_task_name
+    if active_process and active_process.returncode is None:
+        raise HTTPException(status_code=409, detail=f"Task '{active_task_name}' is already running.")
+
+    url_or_file = (payload.get("url") or "").strip()
+    if not url_or_file:
+        raise HTTPException(status_code=400, detail="Video URL or file path is required.")
+
+    lang = (payload.get("lang") or "Hindi").strip()
+    engine = (payload.get("engine") or "elevenlabs").strip()
+    speakers = payload.get("speakers")
+    movie_mode = bool(payload.get("movie", True))
+    force_run = bool(payload.get("force", False))
+
+    active_task_name = f"studio ({engine} -> {lang})"
+    cmd = [
+        PYTHON_EXE,
+        str(PROJECT_ROOT / "pipeline.py"),
+        "--url", url_or_file,
+        "--mode", "studio",
+        "--lang", lang,
+        "--tts", engine,
+        "--demucs-model", "htdemucs_ft",
+        "--no-metadata",
+    ]
+    if movie_mode:
+        cmd.append("--movie")
+    if speakers:
+        cmd.extend(["--speakers", str(int(speakers))])
+    if force_run:
+        cmd.append("--force")
+
+    asyncio.create_task(run_subprocess_stream(cmd, "dubbing-studio"))
+    return {"ok": True, "message": f"Started {active_task_name}"}
+
+
+@app.post("/api/studio/project/{project_id}/speaker/{speaker_id}")
+async def update_studio_speaker(project_id: str, speaker_id: str, payload: Dict[str, Any]):
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from dubbing_studio.studio_project import StudioProject
+
+    proj = StudioProject(_find_studio_project_dir(project_id))
+    updated = proj.update_speaker(
+        speaker_id=speaker_id,
+        gender=payload.get("gender"),
+        voice=payload.get("voice"),
+        label=payload.get("label"),
+        speed=payload.get("speed"),
+    )
+    return {"ok": True, "speaker": updated, "project": proj.data}
+
+
+@app.post("/api/studio/project/{project_id}/clip/{clip_id}")
+async def update_studio_clip(project_id: str, clip_id: int, payload: Dict[str, Any]):
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from dubbing_studio.studio_project import StudioProject
+
+    proj = StudioProject(_find_studio_project_dir(project_id))
+    updated = proj.update_clip(
+        clip_id=clip_id,
+        target_text=payload.get("target_text"),
+        speaker_id=payload.get("speaker_id"),
+        start=payload.get("start"),
+        end=payload.get("end"),
+        voice=payload.get("voice"),
+        speed=payload.get("speed"),
+        locked=payload.get("locked"),
+    )
+    if payload.get("regenerate"):
+        updated = await asyncio.to_thread(proj.synthesize_clip, clip_id, True)
+    return {"ok": True, "clip": updated, "project": proj.data}
+
+
+@app.post("/api/studio/project/{project_id}/clip/{clip_id}/regenerate")
+async def regenerate_studio_clip(project_id: str, clip_id: int):
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from dubbing_studio.studio_project import StudioProject
+
+    proj = StudioProject(_find_studio_project_dir(project_id))
+    updated = await asyncio.to_thread(proj.synthesize_clip, clip_id, True)
+    return {"ok": True, "clip": updated, "project": proj.data}
+
+
+@app.post("/api/studio/project/{project_id}/clip/{clip_id}/split")
+async def split_studio_clip(project_id: str, clip_id: int, payload: Optional[Dict[str, Any]] = None):
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from dubbing_studio.studio_project import StudioProject
+
+    proj = StudioProject(_find_studio_project_dir(project_id))
+    split_time = (payload or {}).get("split_time")
+    parts = proj.split_clip(clip_id, split_time=split_time)
+    return {"ok": True, "parts": parts, "project": proj.data}
+
+
+@app.post("/api/studio/project/{project_id}/clip/{clip_id}/merge")
+async def merge_studio_clip(project_id: str, clip_id: int):
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from dubbing_studio.studio_project import StudioProject
+
+    proj = StudioProject(_find_studio_project_dir(project_id))
+    merged = proj.merge_with_next(clip_id)
+    return {"ok": True, "clip": merged, "project": proj.data}
+
+
+@app.post("/api/studio/project/{project_id}/export")
+async def export_studio_project(project_id: str, payload: Optional[Dict[str, Any]] = None):
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from dubbing_studio.studio_project import StudioProject
+    from dubbing_studio.studio_renderer import render_studio_project
+
+    proj = StudioProject(_find_studio_project_dir(project_id))
+    opts = payload or {}
+    out_path = await asyncio.to_thread(
+        render_studio_project,
+        proj,
+        None,
+        bool(opts.get("burn_subtitles", True)),
+        bool(opts.get("mirror", False)),
+        opts.get("watermark") or None,
+        None,
+        float(opts.get("bgm_volume", 1.0)),
+        float(opts.get("duck_gain", 0.42)),
+        bool(opts.get("force_synth", False)),
+        None,
+    )
+    return {"ok": True, "final_video": str(out_path), "project": proj.data}
+
+
+@app.get("/api/studio/media")
+async def serve_studio_media(path: str = Query(...)):
+    target = Path(path).resolve()
+    allowed_roots = [OUTPUT_DIR.resolve(), (PROJECT_ROOT / "input").resolve()]
+    if not any(str(target).startswith(str(r)) for r in allowed_roots):
+        raise HTTPException(status_code=403, detail="Access outside output/input directories denied")
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Media file not found")
+    return FileResponse(str(target))
+
+
 @app.websocket("/ws/logs")
 async def websocket_logs(websocket: WebSocket):
     await websocket.accept()

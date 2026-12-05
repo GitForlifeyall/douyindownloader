@@ -132,6 +132,10 @@ def adjust_audio_speed(audio: np.ndarray, sample_rate: int, speed: float) -> np.
     return audio
 
 
+_SHARED_LOCAL_MODELS: Dict[str, Any] = {}
+_SHARED_MODEL_LOCK = threading.Lock()
+
+
 class OmniVoiceTTS:
     """
     OmniVoice Text-to-Speech Engine with Voice Design presets,
@@ -161,14 +165,22 @@ class OmniVoiceTTS:
     def _load_local_model(self):
         if self.model is not None:
             return
-        print(f"[OmniVoice] Loading local model on {self.device} (float16)...")
-        from omnivoice import OmniVoice
-        self.model = OmniVoice.from_pretrained(
-            "k2-fsa/OmniVoice",
-            device_map=self.device,
-            dtype=torch.float16 if "cuda" in self.device else torch.float32
-        )
-        print("[OmniVoice] Local model loaded successfully!")
+        with _SHARED_MODEL_LOCK:
+            if self.device in _SHARED_LOCAL_MODELS:
+                self.model = _SHARED_LOCAL_MODELS[self.device]
+                return
+            print(f"[OmniVoice] Loading local model on {self.device} ({'float16' if 'cuda' in self.device else 'float32'})...")
+            from omnivoice import OmniVoice
+            local_snap = Path(r"D:\hf_cache\hub\models--k2-fsa--OmniVoice\snapshots\3fc979d1cd72492cd679c5ac2611e0d7ac047ba1")
+            model_id = str(local_snap) if (local_snap / "model.safetensors").exists() else "k2-fsa/OmniVoice"
+            model = OmniVoice.from_pretrained(
+                model_id,
+                device_map=self.device,
+                dtype=torch.float16 if "cuda" in self.device else torch.float32
+            )
+            _SHARED_LOCAL_MODELS[self.device] = model
+            self.model = model
+            print("[OmniVoice] Local model loaded successfully!")
 
     def _get_or_create_anchor(self, voice_key: str):
         if voice_key in self.anchors:
@@ -212,19 +224,22 @@ class OmniVoiceTTS:
         voice: str = "male_deep",
         lang: str = "Hindi",
         speed: float = 1.0,
-        cache_path: Optional[Path] = None
+        cache_path: Optional[Path] = None,
+        ref_audio: Optional[Union[str, Path]] = None,
+        ref_text: Optional[str] = None,
     ) -> Tuple[np.ndarray, int]:
         if cache_path and cache_path.exists() and cache_path.stat().st_size > 500:
             data, sr = sf.read(str(cache_path))
             return data, sr
 
-        from .tts_google import extract_audio_tags_and_clean_text
-        spoken_text, _ = extract_audio_tags_and_clean_text(text)
-        text = spoken_text or text
+        from .transcriber import sanitize_omnivoice_text
+        text = sanitize_omnivoice_text(text) or str(text or "").strip()
 
         voice_key = self._resolve_voice_key(voice)
         preset = VOICE_PRESETS.get(voice_key, VOICE_PRESETS["male_deep"])
-        instruct_str = preset["instruct"]
+        is_indian_lang = str(lang or "").strip().lower() in ("hindi", "hi", "hinglish", "tamil", "telugu", "bengali", "marathi")
+        instruct_str = preset["instruct"] if is_indian_lang else preset["instruct"].replace(", indian accent", ", american accent")
+        accent_label = preset.get("accent", "Indian Accent / 印度口音") if is_indian_lang else "Auto"
         sp = speed if speed != 1.0 else preset["speed"]
 
         # Ensure deterministic seed for PyTorch
@@ -232,12 +247,27 @@ class OmniVoiceTTS:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(42)
 
-        # Attempt 1: Local GPU model
+        # Attempt 1: Local GPU/CPU OmniVoice model (with dynamic speaker-clone ref if provided)
         if self.use_local:
             try:
                 with self._gen_lock:
                     self._load_local_model()
-                    anchor_prompt = self._get_or_create_anchor(voice_key)
+                    anchor_prompt = None
+                    if ref_audio and Path(ref_audio).exists():
+                        clone_key = f"clone:{Path(ref_audio).resolve()}"
+                        anchor_prompt = self.anchors.get(clone_key)
+                        if anchor_prompt is None:
+                            try:
+                                anchor_prompt = self.model.create_voice_clone_prompt(
+                                    ref_audio=str(ref_audio),
+                                    ref_text=str(ref_text or ""),
+                                )
+                                self.anchors[clone_key] = anchor_prompt
+                            except Exception as ce:
+                                print(f"[OmniVoice] Clone prompt warning ({ce}); using voice preset.")
+                                anchor_prompt = None
+                    if anchor_prompt is None:
+                        anchor_prompt = self._get_or_create_anchor(voice_key)
                     if anchor_prompt is not None:
                         audios = self.model.generate(
                             text=text,
@@ -284,7 +314,7 @@ class OmniVoiceTTS:
                     preset.get("age", "Young Adult / 青年"),
                     preset.get("pitch", "Low Pitch / 低音调"),
                     "Auto",
-                    preset.get("accent", "Indian Accent / 印度口音"),
+                    accent_label,
                     "Auto",
                     api_name="/_design_fn"
                 )

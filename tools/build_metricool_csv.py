@@ -251,7 +251,7 @@ def main() -> None:
                 "Instagram": "true",
                 "Pinterest": "false",
                 "TikTok": "false",
-                "Youtube": "true",
+                "Youtube": "false",
                 "Threads": "true",
                 "Bluesky": "false",
                 "Picture Url 1": direct_url,
